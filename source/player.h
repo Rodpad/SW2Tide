@@ -1,0 +1,68 @@
+#pragma once
+#include <stdbool.h>
+
+#include "tidal.h"
+
+typedef enum { PLAYER_STOPPED, PLAYER_LOADING, PLAYER_PLAYING, PLAYER_PAUSED, PLAYER_ERROR } PlayerState;
+
+typedef struct {
+    PlayerState state;
+    Item track;  // the one playing (or loading)
+    double position, duration;
+    char codec[16];    // "FLAC", "AAC"
+    char format[64];   // "24-bit / 96 kHz" or "320 kbps / 44.1 kHz"
+    char quality[32];  // TIDAL's label: LOSSLESS, HI_RES_LOSSLESS, HIGH
+    char error[256];
+    int index, count;  // place in the queue
+    int buffered_pct;  // how much of the track has been downloaded
+    bool seeking;
+    bool shuffle;
+    int repeat;  // REPEAT_OFF, REPEAT_ALL, REPEAT_ONE
+    bool from_queue;    // the track playing came from the user's queue ("Next in queue")
+    int queue_count;    // tracks waiting in the user's queue
+    char context[128];  // what the list being played is called ("Playing from")
+} PlayerStatus;
+
+enum { REPEAT_OFF, REPEAT_ALL, REPEAT_ONE };
+enum { NORM_OFF, NORM_TRACK, NORM_ALBUM };
+
+bool playerInit(void);
+void playerExit(void);
+
+// Plays tracks (ITEM_TRACK only; others are skipped) from start; start -1 begins the
+// play order (with shuffle on, a random track).
+void playerPlayList(const Item *items, int count, int start);
+// Names the list just given to playerPlayList (shown as "Next from: name").
+void playerSetContextName(const char *name);
+
+// The play queue, as TIDAL has it: the list being played (the context) and the user's
+// queue. Tracks in the user's queue play before the context goes on, from where it was.
+// Shuffle and repeat apply to the context only.
+enum { QUEUE_USER, QUEUE_CONTEXT };
+// next: in front of the user's queue ("Play next"), else at its end ("Add to queue").
+// Only available tracks are taken; returns how many were added.
+int playerQueueAdd(const Item *items, int count, bool next);
+// Copies up to max items of a section from offset (QUEUE_CONTEXT: only those still to
+// come, in play order); returns how many the section has.
+int playerQueueItems(int section, int offset, Item *out, int max);
+void playerQueueJump(int section, int index);  // plays it (user queue: drops those before it)
+void playerQueueRemove(int section, int index);
+void playerQueueMove(int section, int index, int dir);  // -1 up, 1 down
+void playerQueueClear(void);                            // empties the user's queue
+// Shuffle keeps the current track playing and shuffles the rest around it.
+void playerSetShuffle(bool on);
+void playerSetRepeat(int mode);
+// Volume levelling from TIDAL's ReplayGain: NORM_OFF, NORM_TRACK or NORM_ALBUM.
+void playerSetNormalise(int mode);
+void playerToggle(void);
+void playerNext(void);
+void playerPrev(void);
+void playerStop(void);
+void playerSeek(double seconds);
+void playerSetQuality(const char *quality);  // LOSSLESS (default), HIGH, HI_RES_LOSSLESS
+void playerStatus(PlayerStatus *out);
+void playerProbeAudio(void);  // logs what the audio services offer
+
+// The n most recent mono samples (-1..1) at the point that is being heard now.
+// Returns the output sample rate.
+int playerSamples(float *out, int n);

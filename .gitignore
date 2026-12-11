@@ -1,0 +1,24 @@
+# build output
+build/
+*.elf
+*.nacp
+*.nro
+*.nso
+*.map
+*.lst
+# dev harness queue/results (logs can hold account data)
+devq/
+devout/
+screens/
+# local backups and secrets
+*.bak
+*.bak-*
+*.old*
+*.pretheme.bak
+source.bak-*/
+settings.json
+session.json
+*.token
+.env
+.DS_Store
+__pycache__/
