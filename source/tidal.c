@@ -598,6 +598,7 @@ static void readPlaylist(json_t *e, json_t *p, ItemList *out)
 }
 
 static TidalProgress g_progress;
+static __thread bool t_quiet;  // this thread's lists don't report progress (the action thread)
 static void *g_progress_ctx;
 
 void tidalSetProgress(TidalProgress fn, void *ctx)
@@ -670,7 +671,7 @@ static bool listAll(const char *path, const char *unwrap, Reader read, int max, 
     int first = (int)json_array_size(json_object_get(o, "items"));
     readPage(o, unwrap, read, out);
     json_decref(o);
-    if (g_progress) g_progress(out, g_progress_ctx);
+    if (g_progress && !t_quiet) g_progress(out, g_progress_ctx);
     int want = out->total < max ? out->total : max;
     if (first == 0 || first >= want) return true;
     if (first < page_size) page_size = first;  // server's own page size
@@ -708,7 +709,7 @@ static bool listAll(const char *path, const char *unwrap, Reader read, int max, 
         size_t n = json_array_size(json_object_get(pg, "items"));
         readPage(pg, unwrap, read, out);
         json_decref(pg);
-        if (g_progress) g_progress(out, g_progress_ctx);
+        if (g_progress && !t_quiet) g_progress(out, g_progress_ctx);
         i++;
         if (n == 0) break;
     }
@@ -1170,4 +1171,244 @@ bool tidalStreamInfo(const char *track_id, const char *quality, TidalStream *out
         snprintf(out->error, sizeof out->error, "%s", err);
     }
     return false;
+}
+
+// ---------------------------------------------------------------- favourites and playlist edits
+
+void tidalQuietThread(void) { t_quiet = true; }
+
+// method on api.tidal.com/v1/<path> with a form body and an optional extra header.
+// Refreshes the token once on 401. True if TIDAL answered 2xx; r is the answer.
+static bool apiSend(const char *method, const char *path, const char *form, const char *header, NetResponse *r,
+                    char *err, size_t err_size)
+{
+    char token[2048], url[1024];
+    mutexLock(&g_lock);
+    if (S.expires_at && time(NULL) > S.expires_at - 60) refreshToken();
+    snprintf(token, sizeof token, "%s", S.access);
+    snprintf(url, sizeof url, API_URL "%s%scountryCode=%s", path, strchr(path, '?') ? "&" : "?",
+             S.country[0] ? S.country : "US");
+    mutexUnlock(&g_lock);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        bool sent = header ? netRequestHeader(method, url, form, token, header, r)
+                           : netRequest(method, url, form, token, r);
+        LOG("tidal: %s %s [%s] -> %ld %.200s", method, path, form ? form : "", r->status, r->data ? r->data : "");
+        if (sent && r->status == 401 && attempt == 0) {
+            netResponseFree(r);
+            mutexLock(&g_lock);
+            bool ok = strcmp(token, S.access) != 0 || refreshToken();
+            snprintf(token, sizeof token, "%s", S.access);
+            mutexUnlock(&g_lock);
+            if (ok) continue;
+        }
+        if (sent && r->status >= 200 && r->status < 300) return true;
+        json_t *e = sent && r->data ? json_loads(r->data, 0, NULL) : NULL;
+        const char *msg = e ? jstr(e, "userMessage") : "";
+        if (sent) snprintf(err, err_size, "%.180s (HTTP %ld)", *msg ? msg : "TIDAL said no", r->status);
+        else snprintf(err, err_size, "network: %.180s", r->error);
+        json_decref(e);
+        return false;
+    }
+    return false;
+}
+
+// The ids of the user's favourites, by kind: sorted copies for quick lookups.
+typedef struct {
+    char **ids;
+    int count, cap;
+} IdSet;
+static IdSet g_fav[3];  // ITEM_TRACK, ITEM_ALBUM, ITEM_PLAYLIST
+static Mutex g_fav_lock;
+static bool g_fav_loaded;
+
+static IdSet *favSet(ItemKind k) { return k == ITEM_TRACK ? &g_fav[0] : k == ITEM_ALBUM ? &g_fav[1] : k == ITEM_PLAYLIST ? &g_fav[2] : NULL; }
+
+static int idCmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+static int idFind(IdSet *s, const char *id, bool *found)
+{
+    int lo = 0, hi = s->count;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2, c = strcmp(s->ids[mid], id);
+        if (c == 0) {
+            *found = true;
+            return mid;
+        }
+        if (c < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    *found = false;
+    return lo;
+}
+
+static void idSetPut(IdSet *s, const char *id, bool on)
+{
+    bool found;
+    int i = idFind(s, id, &found);
+    if (on && !found) {
+        if (s->count == s->cap) {
+            int cap = s->cap ? s->cap * 2 : 256;
+            char **n = realloc(s->ids, sizeof(char *) * (size_t)cap);
+            if (!n) return;
+            s->ids = n;
+            s->cap = cap;
+        }
+        memmove(s->ids + i + 1, s->ids + i, sizeof(char *) * (size_t)(s->count - i));
+        s->ids[i] = strdup(id);
+        s->count++;
+    } else if (!on && found) {
+        free(s->ids[i]);
+        memmove(s->ids + i, s->ids + i + 1, sizeof(char *) * (size_t)(s->count - i - 1));
+        s->count--;
+    }
+}
+
+bool tidalFavLoad(void)
+{
+    static bool inited;
+    if (!inited) {
+        mutexInit(&g_fav_lock);
+        inited = true;
+    }
+    char p[128], err[256] = "";
+    snprintf(p, sizeof p, "users/%lld/favorites/ids", S.user_id);
+    json_t *o = api(p, err, sizeof err);
+    if (!o) {
+        LOG("tidal: favourite ids: %s", err);
+        return false;
+    }
+    static const char *const keys[3] = {"TRACK", "ALBUM", "PLAYLIST"};
+    IdSet fresh[3] = {{0}};
+    for (int k = 0; k < 3; k++) {
+        json_t *a = json_object_get(o, keys[k]);
+        size_t n = json_array_size(a);
+        fresh[k].ids = calloc(n ? n : 1, sizeof(char *));
+        fresh[k].cap = (int)(n ? n : 1);
+        for (size_t i = 0; i < n; i++) {
+            json_t *v = json_array_get(a, i);
+            char buf[64];
+            if (json_is_string(v)) snprintf(buf, sizeof buf, "%s", json_string_value(v));
+            else if (json_is_integer(v)) snprintf(buf, sizeof buf, "%lld", (long long)json_integer_value(v));
+            else continue;
+            fresh[k].ids[fresh[k].count++] = strdup(buf);
+        }
+        qsort(fresh[k].ids, (size_t)fresh[k].count, sizeof(char *), idCmp);
+    }
+    json_decref(o);
+    mutexLock(&g_fav_lock);
+    for (int k = 0; k < 3; k++) {
+        for (int i = 0; i < g_fav[k].count; i++) free(g_fav[k].ids[i]);
+        free(g_fav[k].ids);
+        g_fav[k] = fresh[k];
+    }
+    g_fav_loaded = true;
+    mutexUnlock(&g_fav_lock);
+    LOG("tidal: favourites: %d tracks, %d albums, %d playlists", fresh[0].count, fresh[1].count, fresh[2].count);
+    return true;
+}
+
+bool tidalIsFav(ItemKind kind, const char *id)
+{
+    IdSet *s = favSet(kind);
+    if (!s || !g_fav_loaded || !id || !*id) return false;
+    mutexLock(&g_fav_lock);
+    bool found;
+    idFind(s, id, &found);
+    mutexUnlock(&g_fav_lock);
+    return found;
+}
+
+void tidalFavMark(ItemKind kind, const char *id, bool on)
+{
+    IdSet *s = favSet(kind);
+    if (!s || !g_fav_loaded) return;
+    mutexLock(&g_fav_lock);
+    idSetPut(s, id, on);
+    mutexUnlock(&g_fav_lock);
+}
+
+bool tidalSetFav(ItemKind kind, const char *id, bool on, char *err, int err_size)
+{
+    const char *what = kind == ITEM_TRACK ? "tracks" : kind == ITEM_ALBUM ? "albums" : "playlists";
+    const char *field = kind == ITEM_TRACK ? "trackIds" : kind == ITEM_ALBUM ? "albumIds" : "uuids";
+    char p[256], form[160] = "";
+    NetResponse r;
+    bool ok;
+    if (on) {
+        snprintf(p, sizeof p, "users/%lld/favorites/%s", S.user_id, what);
+        snprintf(form, sizeof form, "%s=", field);
+        netUrlEncode(form, sizeof form, id);
+        ok = apiSend("POST", p, form, NULL, &r, err, (size_t)err_size);
+    } else {
+        snprintf(p, sizeof p, "users/%lld/favorites/%s/%s", S.user_id, what, id);
+        ok = apiSend("DELETE", p, NULL, NULL, &r, err, (size_t)err_size);
+    }
+    netResponseFree(&r);
+    if (ok) tidalFavMark(kind, id, on);
+    return ok;
+}
+
+static void readOwnPlaylist(json_t *e, json_t *p, ItemList *out)
+{
+    if (!json_is_object(p)) return;
+    json_t *c = json_object_get(p, "creator");
+    if (c && jint(c, "id") && jint(c, "id") != S.user_id) return;
+    readPlaylist(e, p, out);
+}
+
+bool tidalMyPlaylists(ItemList *out)
+{
+    char p[128];
+    snprintf(p, sizeof p, "users/%lld/playlists?order=DATE&orderDirection=DESC", S.user_id);
+    return listAll(p, NULL, readOwnPlaylist, 1000, 50, out);
+}
+
+bool tidalPlaylistAdd(const char *uuid, const char *track_ids, char *err, int err_size)
+{
+    char p[160], hdr[200];
+    snprintf(p, sizeof p, "playlists/%s", uuid);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        NetResponse r;
+        bool ok = apiSend("GET", p, NULL, NULL, &r, err, (size_t)err_size);
+        snprintf(hdr, sizeof hdr, "If-None-Match: %s", r.etag);
+        netResponseFree(&r);
+        if (!ok) return false;
+        size_t fs = strlen(track_ids) + 64;
+        char *form = malloc(fs);
+        if (!form) return false;
+        snprintf(form, fs, "trackIds=");
+        netUrlEncode(form, fs, track_ids);
+        strcat(form, "&onDupes=SKIP");
+        char ip[200];
+        snprintf(ip, sizeof ip, "playlists/%s/items", uuid);
+        ok = apiSend("POST", ip, form, hdr, &r, err, (size_t)err_size);
+        long st = r.status;
+        netResponseFree(&r);
+        free(form);
+        if (ok) return true;
+        if (st != 412) return false;  // 412: the playlist changed under us; once more
+    }
+    return false;
+}
+
+bool tidalPlaylistCreate(const char *title, char *uuid, int uuid_size, char *err, int err_size)
+{
+    char p[128], form[600] = "title=";
+    snprintf(p, sizeof p, "users/%lld/playlists", S.user_id);
+    netUrlEncode(form, sizeof form, title);
+    strcat(form, "&description=");
+    NetResponse r;
+    bool ok = apiSend("POST", p, form, NULL, &r, err, (size_t)err_size);
+    uuid[0] = 0;
+    if (ok) {
+        json_t *o = json_loads(r.data, 0, NULL);
+        snprintf(uuid, (size_t)uuid_size, "%s", jstr(o, "uuid"));
+        json_decref(o);
+        if (!uuid[0]) {
+            snprintf(err, (size_t)err_size, "TIDAL gave no playlist id");
+            ok = false;
+        }
+    }
+    netResponseFree(&r);
+    return ok;
 }

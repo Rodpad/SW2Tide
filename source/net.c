@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "harness.h"
 
@@ -23,6 +24,20 @@ static size_t onData(char *p, size_t size, size_t n, void *user)
     r->len += add;
     d[r->len] = 0;
     return add;
+}
+
+static size_t onHeader(char *p, size_t size, size_t n, void *user)
+{
+    NetResponse *r = user;
+    size_t len = size * n;
+    if (len > 5 && strncasecmp(p, "etag:", 5) == 0) {
+        size_t i = 5;
+        while (i < len && p[i] == ' ') i++;
+        size_t e = len;
+        while (e > i && (p[e - 1] == '\r' || p[e - 1] == '\n' || p[e - 1] == ' ')) e--;
+        snprintf(r->etag, sizeof r->etag, "%.*s", (int)(e - i), p + i);
+    }
+    return len;
 }
 
 static bool request(const char *method, const char *url, const char *form, const char *bearer, const char *userpwd,
@@ -50,6 +65,8 @@ static bool request(const char *method, const char *url, const char *form, const
     curl_easy_setopt(c, CURLOPT_ERRORBUFFER, out->error);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, onData);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, out);
+    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, onHeader);
+    curl_easy_setopt(c, CURLOPT_HEADERDATA, out);
     if (h) curl_easy_setopt(c, CURLOPT_HTTPHEADER, h);
     if (userpwd) curl_easy_setopt(c, CURLOPT_USERPWD, userpwd);
     if (strcmp(method, "POST") == 0) {

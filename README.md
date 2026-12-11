@@ -17,10 +17,15 @@ FFmpeg and plays it through the console's own audio output.
 - QR-code sign-in (scan with your phone, approve, done); Switch User
 - Your albums, playlists, tracks and artists, Recently played, sort (ZL)
 - Search: artists, albums, tracks and playlists; artist pages with top tracks
+- Hold A on a track or tile: Play next, Add to queue, Like / Unlike, Add to playlist
+  (pick one of your playlists or make a new one)
+- Like the playing track with the heart on the now playing bar and player
+- Queue screen: now playing, your queue and what plays next; hold A to play, move up/down or remove, or clear the queue
 - Lossless FLAC streaming, ReplayGain normalisation (track or album)
-- Fullscreen player with shuffle, repeat and a play queue (hold A: Play next / Add to queue)
-- 15-band EQ with saved presets
-- Visualisers: Bars, Orbit, Plasma, Warp, Wave (60 fps)
+- Fullscreen player with shuffle and repeat
+- 15-band EQ with saved presets; pre-gain adjusts itself so boosts never clip
+- Visualisers: Bars, Orbit, Plasma, Warp, Wave (60 fps), with a "Now playing"
+  card when the track changes
 - 17 colour themes, remappable controls, cover art cached on the SD card
 - Up to 4K docked output
 
@@ -37,11 +42,11 @@ Audio output is 48 kHz / 16-bit.
 | Button | Action |
 |---|---|
 | D-pad / stick / touch | move, select |
-| A | open / play (hold A on a track for queue options) |
+| A | open / play (hold A on a track or tile for Play next, queue, like, playlist) |
 | B | back |
 | Y | play / pause |
 | L / R | previous / next track |
-| X | jump to the playback bar |
+| X | jump to the now playing bar (like, queue, visualisers) |
 | ZL | sort |
 | Minus | player, then visualiser |
 | + | exit |

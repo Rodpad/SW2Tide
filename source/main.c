@@ -229,6 +229,133 @@ static void submit(JobKind kind, const char *arg, int view)
     mutexUnlock(&g_job_lock);
 }
 
+// ---------------------------------------------------------------- likes and playlist edits (their own thread)
+
+typedef enum { DO_FAV_LOAD, DO_FAV, DO_MY_PL, DO_PL_ADD } DoKind;
+typedef struct {
+    DoKind kind;
+    Item item;          // DO_FAV, DO_PL_ADD: what to like / add
+    bool on;            // DO_FAV: like (true) or unlike
+    char pl[64];        // DO_PL_ADD: the playlist ("" = make one called pl_name first)
+    char pl_name[192];
+} DoJob;
+#define DO_MAX 16
+static DoJob g_do[DO_MAX];
+static int g_do_head, g_do_count;
+static Mutex g_do_lock;
+static CondVar g_do_cv;
+static Thread g_do_thread;
+static volatile bool g_do_run;
+static char g_do_msg[400];  // a toast for the UI thread to show
+static ItemList g_mypl;     // the user's own playlists, for Add to playlist
+static int g_mypl_state;    // 0 not loaded, 1 loading, 2 ready, -1 failed
+static char g_mypl_err[256];
+
+static void doPost(const DoJob *j)
+{
+    mutexLock(&g_do_lock);
+    if (g_do_count < DO_MAX) {
+        g_do[(g_do_head + g_do_count++) % DO_MAX] = *j;
+        condvarWakeAll(&g_do_cv);
+    }
+    mutexUnlock(&g_do_lock);
+}
+
+static void doSay(const char *msg)
+{
+    mutexLock(&g_do_lock);
+    snprintf(g_do_msg, sizeof g_do_msg, "%s", msg);
+    mutexUnlock(&g_do_lock);
+}
+
+static void doMain(void *arg)
+{
+    (void)arg;
+    tidalQuietThread();  // its album fetches mustn't land in the view that's loading
+    while (g_do_run) {
+        mutexLock(&g_do_lock);
+        while (!g_do_count && g_do_run) condvarWaitTimeout(&g_do_cv, &g_do_lock, 200000000ull);
+        if (!g_do_run) {
+            mutexUnlock(&g_do_lock);
+            break;
+        }
+        DoJob j = g_do[g_do_head];
+        g_do_head = (g_do_head + 1) % DO_MAX;
+        g_do_count--;
+        mutexUnlock(&g_do_lock);
+        char err[256] = "", msg[400];
+        switch (j.kind) {
+        case DO_FAV_LOAD: tidalFavLoad(); break;
+        case DO_FAV: {
+            const char *where = j.item.kind == ITEM_TRACK ? "My Tracks" : j.item.kind == ITEM_ALBUM ? "My Albums" : "Playlists";
+            if (tidalSetFav(j.item.kind, j.item.id, j.on, err, sizeof err)) {
+                snprintf(msg, sizeof msg, j.on ? "Added to %s" : "Removed from %s", where);
+            } else {
+                tidalFavMark(j.item.kind, j.item.id, !j.on);  // the heart goes back
+                snprintf(msg, sizeof msg, "Couldn't %s: %s", j.on ? "like it" : "unlike it", err);
+            }
+            doSay(msg);
+            break;
+        }
+        case DO_MY_PL: {
+            ItemList l = {0};
+            bool ok = tidalMyPlaylists(&l);
+            mutexLock(&g_do_lock);
+            itemListFree(&g_mypl);
+            g_mypl = l;
+            g_mypl_state = ok ? 2 : -1;
+            snprintf(g_mypl_err, sizeof g_mypl_err, "%s", l.error);
+            mutexUnlock(&g_do_lock);
+            break;
+        }
+        case DO_PL_ADD: {
+            // The ids: the track, or all of the album's (or playlist's) tracks.
+            char *ids = NULL;
+            if (j.item.kind == ITEM_TRACK) {
+                ids = strdup(j.item.id);
+            } else {
+                ItemList t = {0};
+                if (j.item.kind == ITEM_ALBUM) tidalAlbumTracks(j.item.id, &t);
+                else tidalPlaylistTracks(j.item.id, &t);
+                ids = calloc((size_t)t.count * 24 + 1, 1);
+                char *o = ids;
+                for (int i = 0; ids && i < t.count; i++) o += sprintf(o, "%s%.20s", i ? "," : "", t.items[i].id);
+                if (!t.count) snprintf(err, sizeof err, "%s", t.error[0] ? t.error : "it has no tracks");
+                itemListFree(&t);
+            }
+            bool ok = ids && ids[0];
+            char uuid[64];
+            snprintf(uuid, sizeof uuid, "%s", j.pl);
+            if (ok && !uuid[0]) {
+                ok = tidalPlaylistCreate(j.pl_name, uuid, sizeof uuid, err, sizeof err);
+                if (ok) {
+                    mutexLock(&g_do_lock);
+                    g_mypl_state = 0;  // the picker fetches the list again
+                    mutexUnlock(&g_do_lock);
+                }
+            }
+            if (ok) ok = tidalPlaylistAdd(uuid, ids, err, sizeof err);
+            free(ids);
+            if (ok) snprintf(msg, sizeof msg, "Added to %s", j.pl_name);
+            else snprintf(msg, sizeof msg, "Couldn't add to %s: %s", j.pl_name, err);
+            doSay(msg);
+            break;
+        }
+        }
+    }
+}
+
+// Likes or unlikes a track, album or playlist: the heart changes now, TIDAL is told in the background.
+static void likeToggle(const Item *it)
+{
+    if (!it || !it->id[0]) return;
+    bool on = !tidalIsFav(it->kind, it->id);
+    tidalFavMark(it->kind, it->id, on);
+    DoJob j = {.kind = DO_FAV, .on = on};
+    j.item = *it;
+    doPost(&j);
+}
+
 // ---------------------------------------------------------------- views
 
 typedef struct {
@@ -293,7 +420,7 @@ static int g_eq_col;         // on the presets row; eqPresetTotal() is Save/Dele
 static bool g_eq_grab;       // a band is picked up: Up/Down change it
 static bool g_focus_bar;  // the controller is on the now-playing controls
 // The now-playing controls, left to right; BAR_VIS only on screens with the bottom bar.
-enum { BAR_SEEK, BAR_SHUFFLE, BAR_PREV, BAR_PLAY, BAR_NEXT, BAR_REPEAT, BAR_QUEUE, BAR_VIS };
+enum { BAR_SEEK, BAR_SHUFFLE, BAR_PREV, BAR_PLAY, BAR_NEXT, BAR_REPEAT, BAR_LIKE, BAR_QUEUE, BAR_VIS };
 static int g_bar_sel = BAR_PLAY;
 static bool g_shuffle;
 static int g_repeat;     // REPEAT_OFF, REPEAT_ALL, REPEAT_ONE
@@ -569,6 +696,8 @@ static void openView(const char *title, JobKind job, const char *arg, bool repla
 }
 
 static void kbdOpen(void);
+static int g_kbd_mode;  // what the on-screen keyboard is for: 0 search, 1 a new playlist's name
+static void pickCreate(const char *name);
 
 // The system keyboard. On kaiHEN it has failed with LibAppletBadExit. libnx gives
 // that same code when the user cancels, so a quick return counts as "didn't open".
@@ -707,7 +836,8 @@ enum { ACT_NONE, ACT_MENU, ACT_ITEM, ACT_BACK, ACT_PLAYPAUSE, ACT_NEXT, ACT_PREV
        ACT_SORT_PICK, ACT_SORT_CLOSE, ACT_VIS_UI, ACT_VIS_STYLE, ACT_EQ_BAND, ACT_EQ_PRESET, ACT_EQ_TOGGLE,
        ACT_EQ_OPEN, ACT_EQ_BACK, ACT_SHUFFLE, ACT_REPEAT, ACT_PLAY_ALL, ACT_SHUFFLE_ALL, ACT_SETTING,
        ACT_NORM, ACT_EQ_SAVE, ACT_THEME, ACT_CTL_OPEN, ACT_CTL_ROW, ACT_CTL_BACK, ACT_SS, ACT_QUEUE_OPEN,
-       ACT_POP_PICK, ACT_POP_CLOSE, ACT_Q_ITEM, ACT_Q_CLEAR, ACT_Q_BACK, ACT_Q_AREA };
+       ACT_POP_PICK, ACT_POP_CLOSE, ACT_Q_ITEM, ACT_Q_CLEAR, ACT_Q_BACK, ACT_Q_AREA, ACT_LIKE, ACT_PICK_ROW,
+       ACT_PICK_CLOSE };
 
 static bool g_sort_menu;  // the sort list is open
 static int g_sort_sel;    // highlighted row in it
@@ -1572,6 +1702,77 @@ static void drawTransport(int cx, int cy, int gap, int pr, int is, const PlayerS
     }
 }
 
+// The standard heart icon's centre line (in a 512 box, y down): four cubic Beziers, from
+// the notch round the right lobe to the point and back up the left.
+static const float HEART_BEZ[4][8] = {
+    {256, 110, 300, 30, 470, 30, 485, 150},
+    {485, 150, 495, 240, 380, 340, 256, 460},
+    {256, 460, 132, 340, 17, 240, 27, 150},
+    {27, 150, 42, 30, 212, 30, 256, 110},
+};
+#define HEART_SEG 20
+#define HEART_PTS (4 * HEART_SEG)
+// Fills px/py with the path at scale k, centred on (x, cy).
+static void heartPath(float x, float cy, float k, float *px, float *py)
+{
+    float minx = 1e9f, maxx = -1e9f, miny = 1e9f, maxy = -1e9f;
+    for (int c = 0; c < 4; c++) {
+        const float *b = HEART_BEZ[c];
+        for (int i = 0; i < HEART_SEG; i++) {
+            float t = (float)i / HEART_SEG, u = 1 - t;
+            float w0 = u * u * u, w1 = 3 * u * u * t, w2 = 3 * u * t * t, w3 = t * t * t;
+            float hx = w0 * b[0] + w1 * b[2] + w2 * b[4] + w3 * b[6], hy = w0 * b[1] + w1 * b[3] + w2 * b[5] + w3 * b[7];
+            int n = c * HEART_SEG + i;
+            px[n] = hx, py[n] = hy;
+            minx = fminf(minx, hx), maxx = fmaxf(maxx, hx), miny = fminf(miny, hy), maxy = fmaxf(maxy, hy);
+        }
+    }
+    float mx = (minx + maxx) / 2, my = (miny + maxy) / 2;
+    for (int i = 0; i < HEART_PTS; i++) px[i] = x + (px[i] - mx) * k, py[i] = cy + (py[i] - my) * k;
+}
+
+static void discF(float cx, float cy, float r, uint32_t c)
+{
+    for (int i = 0; i < 16; i++) {
+        float a0 = i * 6.2831853f / 16, a1 = (i + 1) * 6.2831853f / 16;
+        gfxTriF(cx, cy, cx + r * cosf(a0), cy + r * sinf(a0), cx + r * cosf(a1), cy + r * sinf(a1), c);
+    }
+}
+
+// A heart centred on (x, cy), w across: an even outline thick wide (round joins), filled when fill.
+static void heartShape(float x, float cy, float w, float thick, bool fill, uint32_t c)
+{
+    float px[HEART_PTS], py[HEART_PTS];
+    heartPath(x, cy, (w - thick) / 458.f, px, py);  // the centre line is 458 wide in its box
+    int n = HEART_PTS;
+    if (fill)
+        for (int i = 0; i < n; i++) gfxTriF(x, cy, px[i], py[i], px[(i + 1) % n], py[(i + 1) % n], c);
+    float hw = thick / 2;
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        float dx = px[j] - px[i], dy = py[j] - py[i], l = sqrtf(dx * dx + dy * dy);
+        if (l < 1e-4f) continue;
+        float nx = -dy / l * hw, ny = dx / l * hw;
+        gfxTriF(px[i] + nx, py[i] + ny, px[j] + nx, py[j] + ny, px[j] - nx, py[j] - ny, c);
+        gfxTriF(px[i] + nx, py[i] + ny, px[j] - nx, py[j] - ny, px[i] - nx, py[i] - ny, c);
+        discF(px[i], py[i], hw, c);
+    }
+}
+
+// The like button: an outline heart, or a filled one in the accent colour when the track is liked.
+static void drawLikeButton(int x, int cy, int is, bool liked, bool sel, uint32_t bg)
+{
+    int r = is * 9 / 10;
+    if (sel) {  // the same ring as the transport buttons
+        gfxCircle(x, cy, r + 7, C_TEXT);
+        gfxCircle(x, cy, r + 4, bg);
+        gfxCircle(x, cy, r, C_SEL);
+    }
+    float s = is * 1.4f, t = s * 0.075f < 2.f ? 2.f : s * 0.075f;
+    heartShape(x, cy, s, t, liked, liked ? C_ACCENT : C_DIM);
+    hit(x - is, cy - is, 2 * is, 2 * is, ACT_LIKE, 0);
+}
+
 // The Queue button: a list with a play mark, and how many are queued.
 static void drawQueueButton(int x, int y, int w, int h, const PlayerStatus *ps, bool focus)
 {
@@ -1647,7 +1848,8 @@ static void drawNowPlaying(void)
         gfxTextV(px + pw + 14, 687, 20, 16, FONT_REGULAR, g_seek_grab ? C_ACCENT : C_DIM,
                  ps.state == PLAYER_LOADING ? "Loading..." : t);
     }
-    drawTransport(850, cy, 76, 28, 24, &ps, bar ? g_bar_sel : -1, bg, false);
+    drawTransport(818, cy, 72, 28, 24, &ps, bar ? g_bar_sel : -1, bg, false);
+    drawLikeButton(1040, cy, 24, ps.track.id[0] && tidalIsFav(ITEM_TRACK, ps.track.id), bar && g_bar_sel == BAR_LIKE, bg);
     drawQueueButton(1110, cy - 22, 64, 44, &ps, bar && g_bar_sel == BAR_QUEUE);
     // Opens the fullscreen player.
     const int vx = 1190, vy = cy - 22, vw = 64, vh = 44;
@@ -1746,11 +1948,13 @@ static void drawPlayer(void)
     gfxText(x + w - gfxTextWidth(20, FONT_REGULAR, b), 400, 20, FONT_REGULAR, C_DIM, b);
     if (g_seek_grab && bar) gfxText(x, 330, 18, FONT_BOLD, C_ACCENT, "Left/Right move    A drop    B cancel");
 
-    drawTransport(x + w / 2 - 110, 486, 100, 44, 34, &ps, bar ? g_bar_sel : -1, bg, false);
-    drawQueueButton(x + w - 72 - 18 - 72, 486 - 26, 72, 52, &ps, bar && g_bar_sel == BAR_QUEUE);
+    drawTransport(x + w / 2 - 130, 486, 88, 44, 34, &ps, bar ? g_bar_sel : -1, bg, false);
+    drawLikeButton(x + w - 180, 486, 30, ps.track.id[0] && tidalIsFav(ITEM_TRACK, ps.track.id), bar && g_bar_sel == BAR_LIKE,
+                   bg);
+    drawQueueButton(x + w - 64 - 14 - 64, 486 - 26, 64, 52, &ps, bar && g_bar_sel == BAR_QUEUE);
     // The visualisers: the last control on the row, like on the now playing bar.
     {
-        const int vw = 72, vh = 52, vx = x + w - vw, vy = 486 - vh / 2;
+        const int vw = 64, vh = 52, vx = x + w - vw, vy = 486 - vh / 2;
         drawVisButton(vx, vy, vw, vh, 12, bar && g_bar_sel == BAR_VIS, ACT_VIS);
     }
 
@@ -2127,6 +2331,7 @@ static bool g_kbd_shift;
 static void kbdOpen(void)
 {
     g_kbd = true;
+    g_kbd_mode = 0;
     g_kbd_text[0] = 0;
     g_kbd_sel = 11;
     g_kbd_shift = false;
@@ -2136,6 +2341,10 @@ static void kbdSubmit(void)
 {
     g_kbd = false;
     if (!g_kbd_text[0]) return;
+    if (g_kbd_mode == 1) {
+        pickCreate(g_kbd_text);
+        return;
+    }
     char title[300];
     snprintf(title, sizeof title, "Search: %s", g_kbd_text);
     openView(title, JOB_SEARCH, g_kbd_text, true);
@@ -2194,7 +2403,7 @@ static void drawKeyboard(float a)
     gfxRectAlpha(0, 0, SCREEN_W, SCREEN_H, RGB(0, 0, 0), (int)(150 * a));
     if (a < 1.f) gfxLayerBegin(60, 240, SCREEN_W - 120, 470);
     gfxRoundRect(60, 240, SCREEN_W - 120, 470, 18, C_PANEL);
-    gfxText(95, 256, 20, FONT_BOLD, C_DIM, "Search TIDAL");
+    gfxText(95, 256, 20, FONT_BOLD, C_DIM, g_kbd_mode == 1 ? "Name the new playlist" : "Search TIDAL");
     gfxRoundRect(95, 290, 1090, 54, 10, C_BG);
     int tw = gfxTextFit(112, 300, 28, FONT_REGULAR, C_TEXT, g_kbd_text[0] ? g_kbd_text : "", 1040);
     if ((armGetSystemTick() / 12000000ull) % 2) gfxRect(114 + tw, 302, 3, 32, C_ACCENT);
@@ -2345,9 +2554,26 @@ static void popForQueue(int k)
     popOpen(POP_QITEM, &it);
 }
 
-static const char *const POP_ADD_ROWS[] = {"Play next", "Add to queue", "Cancel"};
 static const char *const POP_Q_ROWS[] = {"Play", "Move up", "Move down", "Remove", "Cancel"};
-static int popRows(void) { return g_pop == POP_ADD ? 3 : 5; }
+// POP_ADD's rows for g_pop_item: their PR_ ids and words; returns how many.
+enum { PR_NEXT, PR_QUEUE, PR_LIKE, PR_PLAYLIST, PR_CANCEL };
+static int popAddRows(int *ids, const char **rows)
+{
+    int n = 0;
+    ids[n] = PR_NEXT, rows[n++] = "Play next";
+    ids[n] = PR_QUEUE, rows[n++] = "Add to queue";
+    ids[n] = PR_LIKE, rows[n++] = tidalIsFav(g_pop_item.kind, g_pop_item.id) ? "Unlike" : "Like";
+    if (g_pop_item.kind != ITEM_PLAYLIST) ids[n] = PR_PLAYLIST, rows[n++] = "Add to playlist";
+    ids[n] = PR_CANCEL, rows[n++] = "Cancel";
+    return n;
+}
+static int popRows(void)
+{
+    int ids[5];
+    const char *rows[5];
+    return g_pop == POP_ADD ? popAddRows(ids, rows) : 5;
+}
+static void pickOpen(const Item *it);
 static float g_pop_a;  // fade
 static int g_pop_shown;  // the kind on screen (still there while it fades out)
 
@@ -2356,8 +2582,19 @@ static void popPick(int row)
     int kind = g_pop;
     g_pop = POP_NONE;
     char msg[300];
-    if (kind == POP_ADD && row < 2) {
-        bool next = row == 0;
+    int pr = -1;
+    if (kind == POP_ADD) {
+        int ids[5];
+        const char *rows[5];
+        int n = popAddRows(ids, rows);
+        if (row >= 0 && row < n) pr = ids[row];
+    }
+    if (pr == PR_LIKE) {
+        likeToggle(&g_pop_item);
+    } else if (pr == PR_PLAYLIST) {
+        pickOpen(&g_pop_item);
+    } else if (kind == POP_ADD && (pr == PR_NEXT || pr == PR_QUEUE)) {
+        bool next = pr == PR_NEXT;
         Item *it = &g_pop_item;
         if (it->kind == ITEM_TRACK) {
             if (!it->available) {
@@ -2400,8 +2637,12 @@ static void popPick(int row)
 
 static void drawPopup(int kind, float a)
 {
-    const char *const *rows = kind == POP_ADD ? POP_ADD_ROWS : POP_Q_ROWS;
-    int n = kind == POP_ADD ? 3 : 5, w = 460, rh = 56, h = 104 + n * rh, x = (SCREEN_W - w) / 2,
+    const char *add_rows[5];
+    int add_ids[5];
+    const char *const *rows = POP_Q_ROWS;
+    int n = 5;
+    if (kind == POP_ADD) n = popAddRows(add_ids, add_rows), rows = add_rows;
+    int w = 460, rh = 56, h = 104 + n * rh, x = (SCREEN_W - w) / 2,
         y = (SCREEN_H - h) / 2 - 20;
     gfxRectAlpha(0, 0, SCREEN_W, SCREEN_H, RGB(0, 0, 0), (int)(140 * a));
     hit(0, 0, SCREEN_W, SCREEN_H, ACT_POP_CLOSE, 0);  // a tap outside closes it
@@ -2417,6 +2658,137 @@ static void drawPopup(int kind, float a)
         if (i == g_pop_sel) gfxRoundRect(x + 10, ry, w - 20, rh - 6, 12, C_ACCENT_DARK);
         gfxTextV(x + 30, ry, rh - 6, 22, i == g_pop_sel ? FONT_BOLD : FONT_REGULAR, i == n - 1 ? C_DIM : C_TEXT, rows[i]);
         hit(x + 10, ry, w - 20, rh - 6, ACT_POP_PICK, i);
+    }
+    if (a < 1.f) gfxLayerEnd((int)(a * 255));
+}
+
+// ---------------------------------------------------------------- Add to playlist
+
+// The picker: "New playlist", then the user's own playlists.
+static bool g_pick;
+static int g_pick_sel, g_pick_top;
+static float g_pick_a;
+static Item g_pick_item;
+#define PICK_VIS 7
+
+static void pickOpen(const Item *it)
+{
+    g_pick = true;
+    g_pick_sel = g_pick_top = 0;
+    g_pick_item = *it;
+    mutexLock(&g_do_lock);
+    if (g_mypl_state != 2) g_mypl_state = 1;  // a list from before stays up while it refreshes
+    mutexUnlock(&g_do_lock);
+    DoJob j = {.kind = DO_MY_PL};
+    doPost(&j);
+    LOG("ui: add to playlist: %s", it->title);
+}
+
+static int pickRows(void)
+{
+    mutexLock(&g_do_lock);
+    int n = 1 + (g_mypl_state == 2 ? g_mypl.count : 0);
+    mutexUnlock(&g_do_lock);
+    return n;
+}
+
+// Makes a playlist called name and adds g_pick_item to it.
+static void pickCreate(const char *name)
+{
+    if (!name || !name[0]) return;
+    DoJob j = {.kind = DO_PL_ADD};
+    j.item = g_pick_item;
+    snprintf(j.pl_name, sizeof j.pl_name, "%s", name);
+    doPost(&j);
+    char msg[300];
+    snprintf(msg, sizeof msg, "Making %s...", name);
+    toast(msg);
+}
+
+static void pickChoose(int row)
+{
+    if (row == 0) {  // New playlist: a name first
+        g_pick = false;
+        char name[128] = "";
+        if (!harnessTakeText(name, sizeof name)) {
+            g_swkbd_ok = "Create";
+            bool shown = systemKeyboard("Name the new playlist", name, sizeof name);
+            g_swkbd_ok = "Search";
+            if (!shown) {  // ours
+                kbdOpen();
+                g_kbd_mode = 1;
+                return;
+            }
+        }
+        pickCreate(name);
+        return;
+    }
+    DoJob j = {.kind = DO_PL_ADD};
+    j.item = g_pick_item;
+    mutexLock(&g_do_lock);
+    bool ok = g_mypl_state == 2 && row - 1 < g_mypl.count;
+    if (ok) {
+        snprintf(j.pl, sizeof j.pl, "%s", g_mypl.items[row - 1].id);
+        snprintf(j.pl_name, sizeof j.pl_name, "%s", g_mypl.items[row - 1].title);
+    }
+    mutexUnlock(&g_do_lock);
+    if (!ok) return;
+    g_pick = false;
+    doPost(&j);
+    char msg[300];
+    snprintf(msg, sizeof msg, "Adding to %s...", j.pl_name);
+    toast(msg);
+}
+
+static void drawPicker(float a)
+{
+    int total = pickRows();
+    if (g_pick_sel >= total) g_pick_sel = total - 1;
+    if (g_pick_sel < g_pick_top) g_pick_top = g_pick_sel;
+    if (g_pick_sel >= g_pick_top + PICK_VIS) g_pick_top = g_pick_sel - PICK_VIS + 1;
+    int vis = total < PICK_VIS ? total : PICK_VIS;
+    mutexLock(&g_do_lock);
+    int state = g_mypl_state;
+    bool note = state != 2 || g_mypl.count == 0;  // a line under the rows: loading, failed or none
+    int w = 600, rh = 56, h = 104 + (vis + (note ? 1 : 0)) * rh + 8, x = (SCREEN_W - w) / 2, y = (SCREEN_H - h) / 2 - 20;
+    gfxRectAlpha(0, 0, SCREEN_W, SCREEN_H, RGB(0, 0, 0), (int)(140 * a));
+    hit(0, 0, SCREEN_W, SCREEN_H, ACT_PICK_CLOSE, 0);
+    if (a < 1.f) gfxLayerBegin(x - 2, y - 2, w + 4, h + 4);
+    gfxRoundRect(x - 2, y - 2, w + 4, h + 4, 18, C_SEL);
+    gfxRoundRect(x, y, w, h, 16, C_PANEL);
+    hit(x, y, w, h, ACT_NONE, 0);
+    drawArt(g_pick_item.cover, x + 20, y + 20, 56, false);
+    gfxText(x + 90, y + 22, 22, FONT_BOLD, C_TEXT, "Add to playlist");
+    gfxTextFit(x + 90, y + 52, 17, FONT_REGULAR, C_DIM, g_pick_item.title, w - 110);
+    for (int k = 0; k < vis; k++) {
+        int i = g_pick_top + k, ry = y + 92 + k * rh;
+        bool sel = i == g_pick_sel;
+        if (sel) gfxRoundRect(x + 10, ry, w - 20, rh - 6, 12, C_ACCENT_DARK);
+        if (i == 0) {
+            gfxTextV(x + 30, ry, rh - 6, 22, FONT_BOLD, sel ? C_TEXT : C_ACCENT, "+  New playlist");
+        } else if (i - 1 < g_mypl.count) {
+            const Item *p = &g_mypl.items[i - 1];
+            char n[24];
+            snprintf(n, sizeof n, "%.20s", p->subtitle);  // "12 tracks"
+            char *dot = strstr(n, "  ");
+            if (dot) *dot = 0;
+            int nw = gfxTextWidth(17, FONT_REGULAR, n);
+            gfxTextV(x + w - 30 - nw, ry, rh - 6, 17, FONT_REGULAR, C_DIM, n);
+            gfxTextFit(x + 30, ry + 13, 22, sel ? FONT_BOLD : FONT_REGULAR, C_TEXT, p->title, w - 90 - nw);
+        }
+        hit(x + 10, ry, w - 20, rh - 6, ACT_PICK_ROW, i);
+    }
+    if (note) {
+        char t[300];
+        if (state == -1) snprintf(t, sizeof t, "Couldn't get your playlists: %.200s", g_mypl_err);
+        else if (state == 2) snprintf(t, sizeof t, "You haven't made any playlists yet");
+        else snprintf(t, sizeof t, "Getting your playlists...");
+        gfxTextFit(x + 30, y + 92 + vis * rh + 14, 18, FONT_REGULAR, state == -1 ? C_ERR : C_DIM, t, w - 60);
+    }
+    mutexUnlock(&g_do_lock);
+    if (total > PICK_VIS) {  // where in the list
+        int track = vis * rh - 6, bar = track * PICK_VIS / total;
+        gfxRect(x + w - 6, y + 92 + (track - bar) * g_pick_top / (total - PICK_VIS), 3, bar, C_DIM);
     }
     if (a < 1.f) gfxLayerEnd((int)(a * 255));
 }
@@ -2671,6 +3043,21 @@ static void doAction(int act, int arg)
     case ACT_Q_ITEM: queueActivate(arg); break;
     case ACT_POP_PICK: popPick(arg); break;
     case ACT_POP_CLOSE: g_pop = POP_NONE; break;
+    case ACT_PICK_ROW:
+        g_pick_sel = arg;
+        pickChoose(arg);
+        break;
+    case ACT_PICK_CLOSE: g_pick = false; break;
+    case ACT_LIKE: {
+        PlayerStatus ps;
+        playerStatus(&ps);
+        if (ps.track.id[0]) {
+            Item t = ps.track;
+            t.kind = ITEM_TRACK;
+            likeToggle(&t);
+        }
+        break;
+    }
     case ACT_OPEN_PLAYER:
         if (g_screen != SCREEN_PLAYER && g_screen != SCREEN_VIS) g_full_return = g_screen;
         g_screen = SCREEN_PLAYER;
@@ -2913,8 +3300,8 @@ static void barInput(u64 down)
                 g_drag_seek = ps.position;
             }
         } else {
-            static const int acts[] = {ACT_NONE, ACT_SHUFFLE, ACT_PREV, ACT_PLAYPAUSE, ACT_NEXT, ACT_REPEAT, ACT_QUEUE_OPEN,
-                                       ACT_OPEN_PLAYER};
+            static const int acts[] = {ACT_NONE, ACT_SHUFFLE, ACT_PREV, ACT_PLAYPAUSE, ACT_NEXT, ACT_REPEAT, ACT_LIKE,
+                                       ACT_QUEUE_OPEN, ACT_OPEN_PLAYER};
             int sel = g_bar_sel;
             doAction(sel == BAR_VIS && g_screen == SCREEN_PLAYER ? ACT_VIS : acts[sel], 0);
             if (sel == BAR_VIS || sel == BAR_QUEUE) barFocus(false);
@@ -3081,6 +3468,15 @@ int main(int argc, char **argv)
     padInitializeDefault(&pad);
     hidInitializeTouchScreen();
     appletSetMediaPlaybackState(true);
+    // The system turns our audio down while a library applet (the keyboard) is
+    // shown over us. Keep it at full level instead.
+    {
+        float mv = -1, lv = -1;
+        appletGetExpectedMasterVolume(&mv, &lv);
+        Result r1 = appletSetTransparentVolumeRate(1.0f);
+        Result r2 = appletSetExpectedMasterVolume(1.0f, 1.0f);
+        LOG("audio: master vol was %.2f/%.2f; transparent rate rc=0x%x, expected rc=0x%x", mv, lv, r1, r2);
+    }
 
     bool gfx_ok = gfxInit();
     bool audio_ok = playerInit();
@@ -3099,6 +3495,15 @@ int main(int argc, char **argv)
     g_worker_run = true;
     threadCreate(&g_worker, workerMain, NULL, NULL, 0x40000, 0x2C, -2);
     threadStart(&g_worker);
+    mutexInit(&g_do_lock);
+    condvarInit(&g_do_cv);
+    g_do_run = true;
+    threadCreate(&g_do_thread, doMain, NULL, NULL, 0x40000, 0x2C, -2);
+    threadStart(&g_do_thread);
+    if (signed_in) {
+        DoJob j = {.kind = DO_FAV_LOAD};
+        doPost(&j);
+    }
 
     bool login_waiting = false;
     int login_result = 0;
@@ -3254,7 +3659,16 @@ int main(int argc, char **argv)
             g_screen = SCREEN_BROWSE;
             g_menu = 0;
             openView("My Tracks", JOB_FAV_TRACKS, NULL, true);
+            DoJob j = {.kind = DO_FAV_LOAD};
+            doPost(&j);
         }
+
+        mutexLock(&g_do_lock);
+        if (g_do_msg[0]) {
+            toast(g_do_msg);
+            g_do_msg[0] = 0;
+        }
+        mutexUnlock(&g_do_lock);
 
         g_hit_count = 0;
         if (g_kbd) {
@@ -3284,6 +3698,15 @@ int main(int argc, char **argv)
             if (fresh & HidNpadButton_A) popPick(g_pop_sel);
             else if (down & HidNpadButton_B) g_pop = POP_NONE;
             down = fresh = 0;  // the screen underneath gets no buttons
+            g_hold_at = 0;
+        }
+        if (g_pick) {
+            int n = pickRows();
+            if ((down & HidNpadButton_AnyUp) && g_pick_sel > 0) g_pick_sel--;
+            if ((down & HidNpadButton_AnyDown) && g_pick_sel < n - 1) g_pick_sel++;
+            if (fresh & HidNpadButton_A) pickChoose(g_pick_sel);
+            else if (down & HidNpadButton_B) g_pick = false;
+            down = fresh = 0;
             g_hold_at = 0;
         }
         if (g_ctl_listen) {
@@ -3549,6 +3972,11 @@ int main(int argc, char **argv)
                 drawPopup(g_pop_shown, g_pop_a);
                 g_hit_off = false;
             }
+            if (fadeTo(&g_pick_a, g_pick) > 0.f) {
+                g_hit_off = !g_pick;
+                drawPicker(g_pick_a);
+                g_hit_off = false;
+            }
             u64 tn = armGetSystemTick();
             if (tn < g_toast_until && tn >= g_toast_at) {
                 float a = fminf(1.f, fminf(armTicksToNs(tn - g_toast_at) / 1e9f / FADE_IN_S,
@@ -3571,6 +3999,12 @@ int main(int argc, char **argv)
     mutexUnlock(&g_job_lock);
     threadWaitForExit(&g_worker);
     threadClose(&g_worker);
+    g_do_run = false;
+    mutexLock(&g_do_lock);
+    condvarWakeAll(&g_do_cv);
+    mutexUnlock(&g_do_lock);
+    threadWaitForExit(&g_do_thread);
+    threadClose(&g_do_thread);
     artExit();
     gfxExit();
     appletSetMediaPlaybackState(false);

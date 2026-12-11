@@ -99,3 +99,17 @@ bool tidalStreamInfo(const char *track_id, const char *quality, TidalStream *out
 
 // https URL of a cover image at size x size (80, 160, 320, 640, 1280).
 void tidalCoverUrl(const char *cover, int size, char *out, int out_size);
+
+// Favourites (likes). tidalFavLoad fetches every favourite id (network); tidalIsFav
+// asks the in-memory copy, which tidalSetFav (network) and tidalFavMark keep current.
+bool tidalFavLoad(void);
+bool tidalIsFav(ItemKind kind, const char *id);  // ITEM_TRACK, ITEM_ALBUM or ITEM_PLAYLIST
+void tidalFavMark(ItemKind kind, const char *id, bool on);
+bool tidalSetFav(ItemKind kind, const char *id, bool on, char *err, int err_size);
+// The calling thread's list fetches don't report to the progress callback.
+void tidalQuietThread(void);
+// The user's own playlists (the ones they can add to), newest first.
+bool tidalMyPlaylists(ItemList *out);
+// Adds tracks (comma-separated ids) to a playlist, skipping ones already there.
+bool tidalPlaylistAdd(const char *uuid, const char *track_ids, char *err, int err_size);
+bool tidalPlaylistCreate(const char *title, char *uuid, int uuid_size, char *err, int err_size);

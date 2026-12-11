@@ -462,6 +462,33 @@ static void computeGain(const TidalStream *st)
     if (have) LOG("player: normalise %s %.2f dB (peak %.3f) -> x%.3f", g_norm == NORM_ALBUM ? "album" : "track", db, peak, g);
 }
 
+// Level meter (diagnostic): logs peak/RMS of what we hand to audout once a second
+// for the first minute of each track, so volume changes can be traced to the source.
+static u64 g_meter_frames, g_meter_total;
+static double g_meter_sq;
+static int g_meter_peak, g_meter_clips;
+static void meterReset(void) { g_meter_frames = g_meter_total = 0; g_meter_sq = 0; g_meter_peak = g_meter_clips = 0; }
+static void meterFeed(const int16_t *pcm, size_t frames)
+{
+    if (g_meter_total >= 60ull * g_out_rate) return;
+    for (size_t i = 0; i < frames * 2; i++) {
+        int v = pcm[i], a = v < 0 ? -v : v;
+        if (a > g_meter_peak) g_meter_peak = a;
+        if (a >= 32767) g_meter_clips++;
+        g_meter_sq += (double)v * v;
+    }
+    g_meter_frames += frames;
+    g_meter_total += frames;
+    if (g_meter_frames >= g_out_rate) {
+        double rms = sqrt(g_meter_sq / (double)(g_meter_frames * 2)) / 32768.0;
+        LOG("level: t=%2llus peak %.1f dBFS rms %.1f dBFS clips %d", (unsigned long long)(g_meter_total / g_out_rate),
+            g_meter_peak ? 20 * log10(g_meter_peak / 32768.0) : -99.0, rms > 0 ? 20 * log10(rms) : -99.0, g_meter_clips);
+        g_meter_frames = 0;
+        g_meter_sq = 0;
+        g_meter_peak = g_meter_clips = 0;
+    }
+}
+
 static void applyGain(int16_t *pcm, size_t frames)
 {
     int32_t g = g_gain;
@@ -732,6 +759,7 @@ static int decodeTrack(Decoder *d, u32 generation)
             if (got > 0) {
                 eqProcess(d->out, (size_t)got, g_out_rate);
                 applyGain(d->out, (size_t)got);
+                meterFeed(d->out, (size_t)got);
                 writePcm(d->out, (size_t)got);
                 frames_out += (u64)got;
                 u64 ahead = framesAhead();
@@ -793,6 +821,7 @@ static void playIndex(int index, u32 generation)
     mutexLock(&g_lock);
     computeGain(&g_stream);
     mutexUnlock(&g_lock);
+    meterReset();
     if (!fetchStart(0, 1)) {
         setState(PLAYER_ERROR, "could not start the download");
         return;

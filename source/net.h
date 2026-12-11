@@ -6,13 +6,14 @@ typedef struct {
     char *data;  // NUL-terminated
     size_t len;
     long status;  // HTTP status, 0 if the request never got an answer
+    char etag[128];  // the ETag response header, "" if none
     char error[256];
 } NetResponse;
 
 void netInit(void);
 void netExit(void);
 
-// method: "GET" or "POST". form: an x-www-form-urlencoded body for POST, or NULL.
+// method: "GET", "POST" or another verb such as "DELETE". form: an x-www-form-urlencoded body for POST, or NULL.
 // bearer: an access token for the Authorization header, or NULL.
 bool netRequest(const char *method, const char *url, const char *form, const char *bearer, NetResponse *out);
 // Same, with HTTP basic auth ("id:secret") instead of a bearer token.

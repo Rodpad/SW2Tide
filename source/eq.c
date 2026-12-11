@@ -51,20 +51,27 @@ static void design(int rate)
     mutexUnlock(&g_lock);
     g_used_rate = rate;
     g_any = false;
-    float max_boost = 0;
+    float max_gain = -1e9f;
+    bool seen = false;
     for (int i = 0; i < EQ_BANDS; i++) {
-        g_active[i] = on && fabsf(gain[i]) >= 0.1f && EQ_FREQS[i] < rate * 0.45f;
+        bool in_range = on && EQ_FREQS[i] < rate * 0.45f;
+        if (in_range) {
+            seen = true;
+            if (gain[i] > max_gain) max_gain = gain[i];
+        }
+        g_active[i] = in_range && fabsf(gain[i]) >= 0.1f;
         if (!g_active[i]) continue;
         g_any = true;
-        if (gain[i] > max_boost) max_boost = gain[i];
         float A = powf(10.f, gain[i] / 40.f), w = 2.f * (float)M_PI * EQ_FREQS[i] / rate;
         float alpha = sinf(w) / (2.f * 2.15f), c = cosf(w);
         float a0 = 1 + alpha / A;
         g_coef[i] = (Coef){(1 + alpha * A) / a0, (-2 * c) / a0, (1 - alpha * A) / a0, (-2 * c) / a0,
                            (1 - alpha / A) / a0};
     }
-    // Turn the whole thing down by the biggest boost, so boosts don't clip.
-    g_pre = powf(10.f, -max_boost / 20.f);
+    // Pre-gain puts the top of the curve at 0 dB: if any band is boosted, turn
+    // everything down by the biggest boost so it can't clip; if every band is cut,
+    // turn everything up by the smallest cut so the EQ doesn't just make it quieter.
+    g_pre = seen ? powf(10.f, -max_gain / 20.f) : 1.f;
     eqResetState();
 }
 
