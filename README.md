@@ -71,12 +71,16 @@ builds, hot-loads new builds into the running app (no Netloader), presses
 buttons, types search text, takes screenshots and collects the log into
 `devout/`. See the top of `tools/devbridge.py` and `source/harness.h`.
 
+## Licence
+
+SW2Tide is free software, distributed under the GNU General Public License, version 2 or (at your option) any later version. See `LICENSE`. The GPL applies because the app links FFmpeg, which is built with `--enable-gpl`.
+
 ## Credits and licences
 
 - [Inter](https://github.com/rsms/inter) font, SIL Open Font License 1.1 (`third_party/Inter-OFL.txt`)
 - [stb_image / stb_truetype](https://github.com/nothings/stb), public domain / MIT
 - [QR Code generator library](https://www.nayuki.io/page/qr-code-generator-library) by Project Nayuki, MIT
-- FFmpeg (LGPL 2.1), curl, jansson, libnx / libounce (ISC)
+- FFmpeg (GPL v2 or later), dav1d (BSD 2-Clause), curl (curl licence), Jansson (MIT), zlib, bzip2, libnx / libounce (ISC), mimalloc (MIT)
 - TIDAL endpoints and device clients as documented by python-tidal (tamland/python-tidal) and tiddl
 
 TIDAL is a trademark of its owner; Switch 2 is a trademark of Nintendo.
