@@ -1,10 +1,9 @@
-<p align="center"><img src="docs/icon.jpg" width="160" alt="SW2Tide icon"></p>
-
 # SW2Tide
+<p align="left"><img src="docs/icon.jpg" width="80" alt="SW2Tide icon">   </p>
+<p></p>A native unofficial TIDAL music player for Nintendo Switch 2 homebrew. No browser and no
+Widevine. Sign in with a QR code and stream lossless FLAC with your Tidal account.</p>
 
-A native TIDAL music player for Nintendo Switch 2 homebrew. No browser and no
-Widevine: it signs in with a QR code, streams lossless FLAC, decodes it with
-FFmpeg and plays it through the console's own audio output.
+<img width="1920" height="1080" alt="photo-collage png" src="https://github.com/user-attachments/assets/7d8bbc44-45c1-45ec-87f9-3515c314678f" /><img width="1920" height="1080" alt="photo-collage png (1)" src="https://github.com/user-attachments/assets/8faef9bb-4ac0-4180-b9c7-081b7131a744" />
 
 > **Unofficial.** SW2Tide is not made, endorsed or supported by TIDAL or
 > Nintendo. It uses TIDAL's undocumented API (the same endpoints and device
