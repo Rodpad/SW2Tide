@@ -29,7 +29,7 @@
 #include "stb_image.h"
 
 #ifndef APP_VERSION
-#define APP_VERSION "0.8"
+#define APP_VERSION "0.81"
 #endif
 #define VERSION_STRING APP_VERSION " (" __DATE__ " " __TIME__ ")"
 
@@ -2771,12 +2771,12 @@ static void drawBrowse(void)
 
     // Sidebar
     gfxRect(0, 0, 270, 610, C_PANEL);
-    drawLogoWaves(24, 16, 42, C_ACCENT);
-    gfxText(80, 14, 34, FONT_BOLD, RGB(0, 0, 0), "SW2TIDE");  // drop shadow
-    gfxText(78, 12, 34, FONT_BOLD, C_ACCENT, "SW2TIDE");  // capitals' tops level with the icon's top
-    gfxTextFitF(80, 43.67f, 13, FONT_REGULAR, C_DIM, "An unofficial Tidal client", 190);  // bottom on the icon's  // bottom level with the icon's
+    drawLogoWaves(24, 29, 42, C_ACCENT);  // centred on the page header's buttons (y 30-70)
+    gfxText(80, 27, 34, FONT_BOLD, RGB(0, 0, 0), "SW2TIDE");  // drop shadow
+    gfxText(78, 25, 34, FONT_BOLD, C_ACCENT, "SW2TIDE");  // capitals' tops level with the icon's top
+    gfxTextFitF(80, 56.67f, 13, FONT_REGULAR, C_DIM, "An unofficial Tidal client", 190);  // bottom on the icon's  // bottom level with the icon's
     for (int i = 0; i < MENU_COUNT; i++) {
-        int y = 84 + i * 52;  // (the profile is on Settings, by the version)
+        int y = 97 + i * 52;  // (the profile is on Settings, by the version)
         bool sel = i == g_menu;
         if (sel) gfxRoundRect(14, y, 242, 46, 10, g_focus_list ? C_SEL : C_ACCENT_MID);
         gfxTextV(32, y, 46, 22, sel ? FONT_BOLD : FONT_REGULAR, C_TEXT, g_menu_names[i]);
@@ -6671,7 +6671,29 @@ int main(int argc, char **argv)
             if (down & g_bind[BIND_PLAY]) doAction(ACT_PLAYPAUSE, 0);
             if ((down & g_bind[BIND_PREV]) && !g_seek_grab) doAction(ACT_PREV, 0);
             if ((down & g_bind[BIND_NEXT]) && !g_seek_grab) doAction(ACT_NEXT, 0);
-            if (down & g_bind[BIND_FULL]) cycleFullscreen();
+            // On a visualiser the full-screen button waits: a tap closes it as before, holding it for HOLD_S
+            // toggles Lyrics on visualisers (Luke, 13 Dec).
+            static u64 minus_at;
+            static bool minus_fired;
+            if ((down & g_bind[BIND_FULL]) && g_screen == SCREEN_VIS) {
+                minus_at = armGetSystemTick();
+                minus_fired = false;
+            } else if (down & g_bind[BIND_FULL]) cycleFullscreen();
+            if (minus_at) {
+                if (g_screen != SCREEN_VIS) minus_at = 0;
+                else if (held & g_bind[BIND_FULL]) {
+                    if (!minus_fired && armTicksToNs(armGetSystemTick() - minus_at) >= (u64)(HOLD_S * 1e9f)) {
+                        minus_fired = true;
+                        g_vis_lyrics = !g_vis_lyrics;
+                        saveSettings();
+                        toast(g_vis_lyrics ? "Lyrics on visualisers: On" : "Lyrics on visualisers: Off");
+                        LOG("ui: vis lyrics %s (hold)", g_vis_lyrics ? "on" : "off");
+                    }
+                } else {
+                    if (!minus_fired) cycleFullscreen();
+                    minus_at = 0;
+                }
+            }
             bool has_bar = g_screen == SCREEN_BROWSE || g_screen == SCREEN_EQ || g_screen == SCREEN_PLAYER ||
                            g_screen == SCREEN_QUEUE || g_screen == SCREEN_LYRICS;
             bool full = g_screen == SCREEN_PLAYER || g_screen == SCREEN_LYRICS;
