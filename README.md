@@ -14,20 +14,45 @@ FFmpeg and plays it through the console's own audio output.
 
 ## Features
 
-- QR-code sign-in (scan with your phone, approve, done); Switch User
-- Your albums, playlists, tracks and artists, Recently played, sort (ZL)
-- Search: artists, albums, tracks and playlists; artist pages with top tracks
-- Hold A on a track or tile: Play next, Add to queue, Like / Unlike, Add to playlist
-  (pick one of your playlists or make a new one)
-- Like the playing track with the heart on the now playing bar and player
-- Queue screen: now playing, your queue and what plays next; hold A to play, move up/down or remove, or clear the queue
-- Lossless FLAC streaming, ReplayGain normalisation (track or album)
-- Fullscreen player with shuffle and repeat
-- 15-band EQ with saved presets; pre-gain adjusts itself so boosts never clip
-- Visualisers: Bars, Orbit, Plasma, Warp, Wave (60 fps), with a "Now playing"
-  card when the track changes
-- 17 colour themes, remappable controls, cover art cached on the SD card
-- Up to 4K docked output
+**Account**
+- QR-code sign-in: scan with your phone, approve, done
+- Log out and Switch user; settings and your queue are kept per TIDAL account
+
+**Browse**
+- Home with For you (Recently played, New releases, mixes and recommendations) and Explore (Genres and Moods)
+- Your library: My Mixes & Radio, My Playlists, My Artists, My Albums, My Tracks, with sorting
+- Search for artists, albums, tracks and playlists, with a filter by type
+- Artist pages with top tracks and the artist's bio; album credits
+- Play all and shuffle on albums and playlists
+
+**Tracks, playlists and the queue**
+- Options on any track or tile: Play next, Add to queue, Track radio, Go to artist or album, Like / Unlike, Add to playlist
+- Like albums, playlists and artists, and the playing track from the now playing bar
+- Playlist editing: create, rename and delete playlists; move tracks up or down, or remove them
+- Queue screen: now playing, your queue and what plays next; play, reorder or remove items, or clear the queue
+- The queue resumes where you left off next time you open the app
+
+**Playback and sound**
+- Lossless FLAC streaming
+- Gapless playback and crossfade (gapless albums stay gapless)
+- Volume normalisation using TIDAL's ReplayGain (track or album)
+- Autoqueue: keeps playing related tracks for infinite play
+- Shuffle, repeat and a sleep timer
+- 15-band equaliser with presets and your own saved ones, set separately for handheld and docked; pre-gain adjusts itself so boosts never clip
+
+**Lyrics and visualisers**
+- Synced lyrics screen; tap a line to jump to it
+- Visualisers: Bars, Orbit, Plasma, Warp, Wave, Aurora, Ripples, Terrain, Fireflies, Jellies and Comets, with optional synced lyrics over them and a "Now playing" card when the track changes
+- Screensaver: a visualiser after a period of inactivity
+
+**Look and controls**
+- 17 colour themes
+- Touch support, including flick scrolling
+- Up to 4K output when docked; cover art cached on the SD card
+- Controller shortcuts, remappable in Settings
+
+**Updates**
+- Checks GitHub for new versions at start, after sleep and every 30 minutes, and installs them from inside the app (0.8 and later)
 
 ## Install
 
@@ -39,19 +64,7 @@ Audio output is 48 kHz / 16-bit.
 
 ## Controls
 
-| Button | Action |
-|---|---|
-| D-pad / stick / touch | move, select |
-| A | open / play (hold A on a track or tile for Play next, queue, like, playlist) |
-| B | back |
-| Y | play / pause |
-| L / R | previous / next track |
-| X | jump to the now playing bar (like, queue, visualisers) |
-| ZL | sort |
-| Minus | player, then visualiser |
-| + | exit |
-
-Most shortcuts can be remapped in Settings > Controls.
+The d-pad, sticks and touch screen move around and select; A opens or plays, B goes back, and + exits. Controller shortcuts for playback, the player, the queue and sorting can be remapped in Settings > Controls.
 
 ## Build
 
