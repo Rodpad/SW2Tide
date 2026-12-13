@@ -21,7 +21,7 @@ enum { THEME_TEAL, THEME_BLUE, THEME_PURPLE, THEME_PINK, THEME_RED, THEME_ORANGE
 
 const char *themeName(int t);
 int themeGet(void);
-void themeSet(int t);   // out of range: Teal
+void themeSet(int t);   // out of range: Blue (the default)
 void themeFrame(void);  // once per frame, before drawing: animates Rainbow
 // Colour of visualiser bar b of bands; tint is the cover's colour.
 uint32_t themeBarColour(uint32_t tint, int b, int bands);

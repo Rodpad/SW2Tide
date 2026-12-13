@@ -20,6 +20,7 @@ void gfxBeginFrame(void);
 // true: draw at 1920x1080 for now (much faster at 4K; the screen scales it up), false: back to
 // full size. Reopens the framebuffer, so the canvas starts black; call between frames.
 void gfxSetLowRes(bool low);
+bool gfxDisplayPoll(void);  // reopens the screen after dock/undock or a TV resolution change; true if it did
 
 // A saved copy of the whole canvas, for screens whose still parts cost a lot to draw at 4K.
 // Restore returns false (and does nothing) unless a copy saved with this key and size exists.
@@ -42,6 +43,8 @@ int gfxCanvasW(void);
 int gfxCanvasH(void);
 
 void gfxClear(uint32_t color);
+// Fills in a slot's colour (slots 0-2) get a fixed, subtle grain (amount: +- tenths of a level, 0 off).
+void gfxSetPanelNoise(int slot, uint32_t color, int amount);
 void gfxRect(int x, int y, int w, int h, uint32_t color);
 void gfxRectAlpha(int x, int y, int w, int h, uint32_t color, int alpha);
 void gfxRoundRect(int x, int y, int w, int h, int r, uint32_t color);
@@ -51,6 +54,12 @@ void gfxTri(int x0, int y0, int x1, int y1, int x2, int y2, uint32_t color);
 void gfxTriF(float x0, float y0, float x1, float y1, float x2, float y2, uint32_t color);
 void gfxRectF(float x, float y, float w, float h, uint32_t color);
 void gfxCircle(int cx, int cy, int r, uint32_t color);
+// Smooth icons: shapes drawn between gfxAABegin (the area they're in) and gfxAAEnd build one
+// coverage mask, ignoring their colours (after gfxAAErase(true) they cut it instead); gfxAAEnd
+// then paints the mask in color with smooth edges. Text isn't affected.
+void gfxAABegin(int x, int y, int w, int h);
+void gfxAAErase(bool on);
+void gfxAAEnd(uint32_t color);
 // A solid line thick layout px wide, with round-ish ends.
 void gfxLine(float x0, float y0, float x1, float y1, float thick, uint32_t color);
 // Vertical gradient fill from top colour to bottom colour.
@@ -60,6 +69,7 @@ void gfxGradient(int x, int y, int w, int h, uint32_t top, uint32_t bottom);
 int gfxText(int x, int y, int px, int font, uint32_t color, const char *utf8);
 // Same, cut with "..." to fit max_w.
 int gfxTextFit(int x, int y, int px, int font, uint32_t color, const char *utf8, int max_w);
+int gfxTextFitF(int x, float y, int px, int font, uint32_t color, const char *utf8, int max_w);  // y to the real pixel
 int gfxTextWidth(int px, int font, const char *utf8);
 // Text whose capital letters sit centred in the box from y to y+h, starting at x.
 int gfxTextV(int x, int y, int h, int px, int font, uint32_t color, const char *utf8);
@@ -73,7 +83,37 @@ void gfxImage(int x, int y, int w, int h, const uint8_t *rgba, int iw, int ih);
 void gfxImageSmooth(int x, int y, int w, int h, const uint32_t *px, int iw, int ih);
 
 // Light on dark (each channel keeps the brighter value): a line thick px wide, a filled dot.
+// width is in logical pixels and may be fractional. A line that tapers sets width1 and color1
+// for its (x1, y1) end and blends smoothly from one end to the other; width1 0 means the
+// same all along. Chained tapered lines that share their ends' widths and colours join
+// without a visible step.
+typedef struct {
+    float x0, y0, x1, y1;
+    float width;
+    uint32_t color;
+    float width1;
+    uint32_t color1;
+} GfxLightLine;
+void gfxLightLines(const GfxLightLine *lines, int count);
+// The same lines as soft glows: full colour on the line, fading to nothing at width/2.
+void gfxGlowLines(const GfxLightLine *lines, int count);
 void gfxLineLight(float x0, float y0, float x1, float y1, int thick, uint32_t color);
-void gfxDotLight(int cx, int cy, int r, uint32_t color);
+void gfxGlow(float cx, float cy, float rx, float ry, uint32_t color);
+void gfxDotLight(float cx, float cy, float r, uint32_t color);
 // Darkens the whole canvas: each channel times keep/256 (for trails).
 void gfxFade(int keep);
+
+// Text drawn once into a sprite with a soft shadow (blurred, a little below), then drawn
+// many times at any opacity: for text over moving pictures. Remake it if gfxScale() changes.
+typedef struct {
+    int w, h, pad;
+    float s;
+    uint8_t *a, *sh;  // the text's coverage and its shadow's, w x h
+} GfxTextSprite;
+bool gfxTextSpriteMake(GfxTextSprite *t, int px, int font, const char *utf8);
+// x, y: the text's top left, as for gfxText. alpha scales both; shadow (0-255) is its strength.
+void gfxTextSpriteDraw(const GfxTextSprite *t, int x, int y, uint32_t color, int alpha, int shadow);
+void gfxTextSpriteFree(GfxTextSprite *t);
+// The same for a filled polygon: points in layout pixels from the top left of a bw x bh box;
+// draw it with gfxTextSpriteDraw at the box's top left. Its shadow is centred under it.
+bool gfxPolySpriteMake(GfxTextSprite *t, const float *px, const float *py, int n, float bw, float bh);

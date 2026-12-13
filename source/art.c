@@ -315,8 +315,9 @@ static uint8_t *fetch(NetConn *conn, const char *id, const int *sizes, int nsize
         }
     }
     for (int i = 0; i < nsizes; i++) {
-        char url[256];
+        char url[1024];
         tidalCoverUrl(id, sizes[i], url, sizeof url);
+        if (!url[0]) break;  // a mix whose artwork address isn't known (yet)
         NetResponse r;
         u64 t0 = armTicksToNs(armGetSystemTick());
         bool ok = netConnGet(conn, url, &r) && r.status == 200;
@@ -332,7 +333,13 @@ static uint8_t *fetch(NetConn *conn, const char *id, const int *sizes, int nsize
         long status = r.status;
         netResponseFree(&r);
         if (px) return px;
-        if (status != 404) break;  // only a missing size is worth another try
+        // A size that doesn't exist answers 404 or 403 (artist pictures), and a few
+        // files stb_image can't decode (some progressive JPEGs): try the next size.
+        if (status != 404 && status != 403 && status != 200) {
+            LOG("art: %s -> %ld", url, status);
+            break;
+        }
+        if (i == nsizes - 1) LOG("art: %s -> %ld%s (no size left)", url, status, status == 200 ? ", not decoded" : "");
     }
     return NULL;
 }

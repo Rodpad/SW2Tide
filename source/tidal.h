@@ -1,9 +1,11 @@
 // The parts of TIDAL's (unofficial, undocumented) API that the player needs.
 // It can change without notice; every call logs what went wrong.
 #pragma once
+#include <stddef.h>
 #include <stdbool.h>
 
-typedef enum { ITEM_TRACK, ITEM_ALBUM, ITEM_PLAYLIST, ITEM_MENU, ITEM_ARTIST } ItemKind;
+// ITEM_MIX: a TIDAL mix or radio (its tracks come from tidalMixTracks). ITEM_HEADER: a row title on Home.
+typedef enum { ITEM_TRACK, ITEM_ALBUM, ITEM_PLAYLIST, ITEM_MENU, ITEM_ARTIST, ITEM_MIX, ITEM_HEADER } ItemKind;
 
 typedef struct {
     ItemKind kind;
@@ -20,6 +22,7 @@ typedef struct {
     int released;       // albums: YYYYMMDD
     int order;          // position as TIDAL listed it
     char album_id[24];  // tracks: their album; albums: themselves
+    char artist_id[24]; // tracks and albums: the main artist
     long long played;   // filled in by the UI from its play history (unix time, 0 = never)
     int track_no, disc; // tracks: position on the album and disc (0 = unknown)
 } Item;
@@ -59,6 +62,8 @@ void tidalStreamFree(TidalStream *s);
 
 bool tidalInit(void);  // loads the saved session; true if signed in
 bool tidalSignedIn(void);
+long long tidalUserId(void);
+void tidalClearFavorites(void);
 const char *tidalUserName(void);
 // Fetches the TIDAL profile's display name (also kept as tidalUserName) and its
 // picture URL (empty if none). Network: call off the UI thread.
@@ -84,15 +89,37 @@ bool tidalFavoriteTracks(ItemList *out);
 bool tidalFavoriteAlbums(ItemList *out);
 bool tidalPlaylists(ItemList *out);
 bool tidalAlbumTracks(const char *album_id, ItemList *out);
+void tidalAlbumRows(const char *album_id, ItemList *out);  // TIDAL's rows under an album: more by them, related
 bool tidalPlaylistTracks(const char *uuid, ItemList *out);
-// An artist's page: top 10 tracks, a "More top tracks" ITEM_MENU (id = artist id)
+// An artist's page in rows (ITEM_HEADER ids "top", "albums", "singles"): top 10 tracks and a "More top tracks" ITEM_MENU (id = artist id)
 // when there are more, then albums and EPs/singles, newest first.
 bool tidalArtist(const char *artist_id, ItemList *out);
 // All of an artist's top tracks.
 bool tidalArtistTopTracks(const char *artist_id, ItemList *out);
-bool tidalSearch(const char *query, ItemList *out);
+// Tracks like this one (TIDAL's track radio).
+bool tidalTrackRadio(const char *track_id, ItemList *out);
+// A track's lyrics: plain text and synced "[mm:ss.xx] line" rows (either may be NULL; free them).
+bool tidalLyrics(const char *track_id, char **plain, char **synced, char *err, size_t err_size);
+// types: SEARCH_* bits, the kinds of result wanted (0 = all).
+enum { SEARCH_ARTISTS = 1, SEARCH_ALBUMS = 2, SEARCH_TRACKS = 4, SEARCH_PLAYLISTS = 8, SEARCH_ALL = 15 };
+bool tidalSearch(const char *query, int types, ItemList *out);
+// Text pages (malloc'd; NULL on failure, with err saying why). Network: off the UI thread.
+// The bio is paragraphs. Credits are lines: \x01 starts a heading, else "Role\tNames".
+char *tidalArtistBio(const char *artist_id, char *err, int err_size);
+char *tidalAlbumCredits(const char *album_id, char *err, int err_size);
 // TIDAL's own "Recently played" (from the home page), newest first.
 bool tidalRecentlyPlayed(ItemList *out);
+
+// Favourite artists, newest first.
+bool tidalFavoriteArtists(ItemList *out);
+// The user's mixes and radio stations (My Mixes, then the home feed's suggested ones).
+bool tidalMyMixes(ItemList *out);
+bool tidalMixTracks(const char *mix_id, ItemList *out);
+// Home: tab 0 "For you" (the personal feed), 1 "Explore" (editorial). Rows are an
+// ITEM_HEADER (the row's title) followed by its items.
+bool tidalHome(int tab, ItemList *out);
+bool tidalPage(const char *path, ItemList *out);        // a v1 page (pages/genre_...) in rows
+bool tidalPageLinks(const char *which, ItemList *out);  // Explore's "Genres" / "Moods" links as ITEM_MENU (id = page path)
 
 // quality: "LOSSLESS", "HIGH" or "HI_RES_LOSSLESS". Falls back to lower ones.
 bool tidalStreamInfo(const char *track_id, const char *quality, TidalStream *out);
@@ -113,3 +140,10 @@ bool tidalMyPlaylists(ItemList *out);
 // Adds tracks (comma-separated ids) to a playlist, skipping ones already there.
 bool tidalPlaylistAdd(const char *uuid, const char *track_ids, char *err, int err_size);
 bool tidalPlaylistCreate(const char *title, char *uuid, int uuid_size, char *err, int err_size);
+// Edits to the user's own playlists. pos is the track's place among the playlist's tracks
+// (tidalPlaylistTracks order) and track_id is checked against it; dir -1 moves it up, 1 down.
+bool tidalPlaylistRemove(const char *uuid, int pos, const char *track_id, char *err, int err_size);
+bool tidalPlaylistMove(const char *uuid, int pos, const char *track_id, int dir, char *err, int err_size);
+// description NULL keeps the playlist's own.
+bool tidalPlaylistRename(const char *uuid, const char *title, const char *description, char *err, int err_size);
+bool tidalPlaylistDelete(const char *uuid, char *err, int err_size);

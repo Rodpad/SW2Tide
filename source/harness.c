@@ -67,26 +67,6 @@ void harnessRoute(const char *path, HarnessRoute fn)
 }
 static char g_next_path[160];
 
-static void copyFile(const char *from, const char *to)
-{
-    char tmp[200];
-    snprintf(tmp, sizeof tmp, "%s.copy", to);
-    FILE *in = fopen(from, "rb"), *out = in ? fopen(tmp, "wb") : NULL;
-    bool ok = in && out;
-    char *buf = ok ? malloc(256 * 1024) : NULL;
-    size_t n;
-    while (ok && buf && (n = fread(buf, 1, 256 * 1024, in)) > 0) ok = fwrite(buf, 1, n, out) == n;
-    free(buf);
-    if (in) fclose(in);
-    if (out && fclose(out) != 0) ok = false;
-    if (ok) {
-        unlink(to);
-        ok = rename(tmp, to) == 0;
-    }
-    if (!ok) unlink(tmp);
-    LOG("harness: copy to %s %s (errno %d)", to, ok ? "done" : "failed, hbmenu keeps the older build", errno);
-}
-
 // ---------------------------------------------------------------- logging
 
 void harnessLog(const char *fmt, ...)
@@ -451,8 +431,6 @@ static void handleReload(int fd, const char *already, size_t already_len, size_t
         replyText(fd, 500, "rename failed\n");
         return;
     }
-    // Best effort: also make it the copy hbmenu starts, for the next manual launch.
-    copyFile(g_next_path, APP_NRO);
     LOG("harness: new build received (%zu bytes), restarting into it", content_length);
     replyText(fd, 200, "reloading\n");
     g_reload = true;

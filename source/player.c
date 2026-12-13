@@ -42,7 +42,6 @@ typedef struct {
     bool eof, abort, failed;
 } Ring;
 
-static Ring g_ring;
 
 static void ringReset(Ring *r, int64_t start)
 {
@@ -101,39 +100,73 @@ static int ringRead(Ring *r, uint8_t *p, int n)
 
 // ---------------------------------------------------------------- download thread
 
-static Thread g_fetch_thread;
-static bool g_fetch_running;
-static TidalStream g_stream;
-static int g_fetch_first_media;  // DASH: first media segment to fetch (index into urls, >= 1)
-static size_t g_url_written;     // bytes of the current URL received (for resuming)
+typedef struct {
+    AVFormatContext *fmt;
+    AVIOContext *io;
+    AVCodecContext *dec;
+    SwrContext *swr;
+    AVPacket *pkt;
+    AVFrame *frame;
+    int stream;
+    int16_t *out;
+    int out_cap;  // frames
+} Decoder;
+
+// A track being played: its download, its decoder and the audio decoded but not yet used.
+// Two of them: the one playing, and the next one (opened early for gapless and crossfade).
+typedef struct {
+    Ring ring;
+    TidalStream stream;
+    Thread fetch_thread;
+    bool fetch_running;
+    int first_media;      // DASH: first media segment to fetch (index into urls, >= 1)
+    size_t url_written;   // bytes of the current URL received (for resuming)
+    int64_t range_from;   // where the current request started
+    int64_t io_pos;       // file offset the decoder has read up to
+    Decoder d;
+    Item track;
+    double duration;
+    int32_t gain;         // normalisation, 1.0 = 1 << 15
+    double base_s;        // time of the first frame since the last (re)start
+    u64 frames_out;       // frames used since base_s
+    bool take_pts, eof;
+    int16_t *fifo;        // decoded stereo frames not used yet
+    int fifo_n, fifo_cap;
+} Source;
+
+static Source g_src[2];
+static int g_cur;  // g_src[g_cur] plays; the other is the next track
+#define CUR (&g_src[g_cur])
+#define NXT (&g_src[g_cur ^ 1])
 
 static size_t onBody(char *p, size_t size, size_t n, void *user)
 {
-    (void)user;
-    size_t done = ringWrite(&g_ring, (const uint8_t *)p, size * n);
-    g_url_written += done;
+    Source *s = user;
+    size_t done = ringWrite(&s->ring, (const uint8_t *)p, size * n);
+    s->url_written += done;
     return done;
 }
 
 static int onProgress(void *user, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow)
 {
-    int64_t *range_start = user;
+    Source *s = user;
     (void)dlnow;
     (void)ultotal;
     (void)ulnow;
-    if (dltotal > 0 && g_stream.url_count == 1 && g_ring.file_size <= 0) {
-        mutexLock(&g_ring.lock);
-        g_ring.file_size = *range_start + (int64_t)dltotal;
-        mutexUnlock(&g_ring.lock);
+    if (dltotal > 0 && s->stream.url_count == 1 && s->ring.file_size <= 0) {
+        mutexLock(&s->ring.lock);
+        s->ring.file_size = s->range_from + (int64_t)dltotal;
+        mutexUnlock(&s->ring.lock);
     }
-    return g_ring.abort ? 1 : 0;
+    return s->ring.abort ? 1 : 0;
 }
 
-static bool fetchUrl(CURL *c, const char *url, int64_t offset)
+static bool fetchUrl(Source *s, CURL *c, const char *url, int64_t offset)
 {
-    g_url_written = 0;
-    for (int attempt = 0; attempt < 5 && !g_ring.abort; attempt++) {
-        int64_t from = offset + (int64_t)g_url_written;
+    s->url_written = 0;
+    for (int attempt = 0; attempt < 5 && !s->ring.abort; attempt++) {
+        int64_t from = offset + (int64_t)s->url_written;
+        s->range_from = from;
         char range[48];
         curl_easy_reset(c);
         curl_easy_setopt(c, CURLOPT_URL, url);
@@ -143,18 +176,19 @@ static bool fetchUrl(CURL *c, const char *url, int64_t offset)
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 20L);
         curl_easy_setopt(c, CURLOPT_FAILONERROR, 1L);
         curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, onBody);
+        curl_easy_setopt(c, CURLOPT_WRITEDATA, s);
         curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
         curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, onProgress);
-        curl_easy_setopt(c, CURLOPT_XFERINFODATA, &from);
+        curl_easy_setopt(c, CURLOPT_XFERINFODATA, s);
         if (from > 0) {
             snprintf(range, sizeof range, "%lld-", (long long)from);
             curl_easy_setopt(c, CURLOPT_RANGE, range);
         }
         CURLcode rc = curl_easy_perform(c);
         if (rc == CURLE_OK) return true;
-        if (g_ring.abort) return false;
+        if (s->ring.abort) return false;
         // Carries on from where it broke (HTTP range), so nothing is repeated.
-        LOG("player: download broke at %lld (%s), resuming (try %d)", (long long)(offset + g_url_written),
+        LOG("player: download broke at %lld (%s), resuming (try %d)", (long long)(offset + s->url_written),
             curl_easy_strerror(rc), attempt + 1);
         svcSleepThread(500000000ull);
     }
@@ -163,52 +197,57 @@ static bool fetchUrl(CURL *c, const char *url, int64_t offset)
 
 static void fetchMain(void *arg)
 {
-    (void)arg;
+    Source *s = arg;
     CURL *c = curl_easy_init();
     u64 t0 = armGetSystemTick();
     bool ok = c != NULL;
-    if (ok && g_stream.url_count == 1) {
-        ok = fetchUrl(c, g_stream.urls[0], g_ring.start);
+    if (ok && s->stream.url_count == 1) {
+        ok = fetchUrl(s, c, s->stream.urls[0], s->ring.start);
     } else if (ok) {
-        ok = fetchUrl(c, g_stream.urls[0], 0);  // init segment
-        for (int i = g_fetch_first_media; ok && i < g_stream.url_count && !g_ring.abort; i++)
-            ok = fetchUrl(c, g_stream.urls[i], 0);
+        ok = fetchUrl(s, c, s->stream.urls[0], 0);  // init segment
+        for (int i = s->first_media; ok && i < s->stream.url_count && !s->ring.abort; i++)
+            ok = fetchUrl(s, c, s->stream.urls[i], 0);
     }
     if (c) curl_easy_cleanup(c);
-    double s = armTicksToNs(armGetSystemTick() - t0) / 1e9;
-    if (!g_ring.abort)
-        LOG("player: downloaded %zu KB in %.1f s (%.0f KB/s)%s", g_ring.written / 1024, s,
-            s > 0 ? g_ring.written / 1024.0 / s : 0, ok ? "" : " - FAILED");
-    mutexLock(&g_ring.lock);
-    g_ring.failed = !ok && !g_ring.abort;
-    g_ring.eof = true;
-    condvarWakeAll(&g_ring.cv);
-    mutexUnlock(&g_ring.lock);
+    double t = armTicksToNs(armGetSystemTick() - t0) / 1e9;
+    if (!s->ring.abort)
+        LOG("player: downloaded %zu KB in %.1f s (%.0f KB/s)%s", s->ring.written / 1024, t,
+            t > 0 ? s->ring.written / 1024.0 / t : 0, ok ? "" : " - FAILED");
+    mutexLock(&s->ring.lock);
+    s->ring.failed = !ok && !s->ring.abort;
+    s->ring.eof = true;
+    condvarWakeAll(&s->ring.cv);
+    mutexUnlock(&s->ring.lock);
 }
 
-static void fetchStop(void)
+static void ringAbort(Ring *r)
 {
-    if (!g_fetch_running) return;
-    mutexLock(&g_ring.lock);
-    g_ring.abort = true;
-    condvarWakeAll(&g_ring.cv);
-    mutexUnlock(&g_ring.lock);
-    threadWaitForExit(&g_fetch_thread);
-    threadClose(&g_fetch_thread);
-    g_fetch_running = false;
+    mutexLock(&r->lock);
+    r->abort = true;
+    condvarWakeAll(&r->cv);
+    mutexUnlock(&r->lock);
 }
 
-static bool fetchStart(int64_t offset, int first_media)
+static void fetchStop(Source *s)
 {
-    fetchStop();
-    ringReset(&g_ring, offset);
-    g_fetch_first_media = first_media < 1 ? 1 : first_media;
-    if (R_FAILED(threadCreate(&g_fetch_thread, fetchMain, NULL, NULL, 0x40000, 0x2C, -2))) return false;
-    if (R_FAILED(threadStart(&g_fetch_thread))) {
-        threadClose(&g_fetch_thread);
+    if (!s->fetch_running) return;
+    ringAbort(&s->ring);
+    threadWaitForExit(&s->fetch_thread);
+    threadClose(&s->fetch_thread);
+    s->fetch_running = false;
+}
+
+static bool fetchStart(Source *s, int64_t offset, int first_media)
+{
+    fetchStop(s);
+    ringReset(&s->ring, offset);
+    s->first_media = first_media < 1 ? 1 : first_media;
+    if (R_FAILED(threadCreate(&s->fetch_thread, fetchMain, s, NULL, 0x40000, 0x2C, -2))) return false;
+    if (R_FAILED(threadStart(&s->fetch_thread))) {
+        threadClose(&s->fetch_thread);
         return false;
     }
-    g_fetch_running = true;
+    s->fetch_running = true;
     return true;
 }
 
@@ -328,6 +367,8 @@ int playerSamples(float *out, int n)
 
 static Mutex g_lock;
 static Thread g_thread;
+static bool g_decoding;
+static CondVar g_idle;
 static volatile bool g_running;
 static PlayerStatus g_status;
 static Item *g_queue;
@@ -341,7 +382,6 @@ static int g_uq_count, g_uq_cap;
 static bool g_play_uq;
 static bool g_shuffle;
 static int g_repeat, g_norm;
-static volatile int32_t g_gain = 1 << 15;  // normalisation gain, 1.0 = 1 << 15
 
 // Rebuilds the play order with queue entry first (-1: none) as the current one.
 static void buildOrderLocked(int first)
@@ -442,7 +482,7 @@ static bool advanceLocked(bool manual)
     return false;
 }
 
-static void computeGain(const TidalStream *st)
+static int32_t computeGain(const TidalStream *st)
 {
     float db = 0, peak = 1;
     bool have = false;
@@ -458,8 +498,8 @@ static void computeGain(const TidalStream *st)
     float g = have ? powf(10.f, db / 20.f) : 1.f;
     if (peak > 0 && g * peak > 1.f) g = 1.f / peak;  // never push the loudest sample past full scale
     if (g > 4.f) g = 4.f;
-    g_gain = (int32_t)(g * 32768.f + 0.5f);
     if (have) LOG("player: normalise %s %.2f dB (peak %.3f) -> x%.3f", g_norm == NORM_ALBUM ? "album" : "track", db, peak, g);
+    return (int32_t)(g * 32768.f + 0.5f);
 }
 
 // Level meter (diagnostic): logs peak/RMS of what we hand to audout once a second
@@ -489,9 +529,8 @@ static void meterFeed(const int16_t *pcm, size_t frames)
     }
 }
 
-static void applyGain(int16_t *pcm, size_t frames)
+static void applyGain(int16_t *pcm, size_t frames, int32_t g)
 {
-    int32_t g = g_gain;
     if (g == 1 << 15) return;
     for (size_t i = 0; i < frames * 2; i++) {
         int32_t v = (pcm[i] * g + (1 << 14)) >> 15;
@@ -502,6 +541,9 @@ static volatile int g_command;
 static char g_quality[24] = "LOSSLESS";
 static volatile u32 g_generation;  // bumps whenever what should play changes
 static double g_seek_to = -1;      // pending seek, seconds
+// Restored from the last run: the track shows paused at its place but isn't opened until Play.
+static bool g_restored;
+static double g_resume_at;  // where the next load starts (the restored place), 0 = the start
 
 enum { CMD_NONE, CMD_LOAD };
 
@@ -516,51 +558,37 @@ static void setState(PlayerState s, const char *error)
 
 // ---------------------------------------------------------------- decoding
 
-typedef struct {
-    AVFormatContext *fmt;
-    AVIOContext *io;
-    AVCodecContext *dec;
-    SwrContext *swr;
-    AVPacket *pkt;
-    AVFrame *frame;
-    int stream;
-    int16_t *out;
-    int out_cap;  // frames
-} Decoder;
-
-static int64_t g_io_pos;  // file offset the decoder has read up to
-
 static int ioRead(void *opaque, uint8_t *buf, int size)
 {
-    (void)opaque;
-    int n = ringRead(&g_ring, buf, size);
-    g_io_pos += n;
+    Source *s = opaque;
+    int n = ringRead(&s->ring, buf, size);
+    s->io_pos += n;
     return n > 0 ? n : AVERROR_EOF;
 }
 
 static int64_t ioSeek(void *opaque, int64_t offset, int whence)
 {
-    (void)opaque;
-    int64_t size = g_ring.file_size;
+    Source *s = opaque;
+    int64_t size = s->ring.file_size;
     if (whence & AVSEEK_SIZE) return size > 0 ? size : -1;
     whence &= ~AVSEEK_FORCE;
-    int64_t to = whence == SEEK_SET ? offset : whence == SEEK_CUR ? g_io_pos + offset
+    int64_t to = whence == SEEK_SET ? offset : whence == SEEK_CUR ? s->io_pos + offset
                : whence == SEEK_END && size > 0 ? size + offset : -1;
     if (to < 0 || (size > 0 && to > size)) return -1;
-    if (to == g_io_pos) return to;
+    if (to == s->io_pos) return to;
     // A short hop forward inside what is already downloaded: skip, no new request.
-    if (to > g_io_pos && to - g_io_pos <= (int64_t)g_ring.size) {
-        int64_t skip = to - g_io_pos;
+    if (to > s->io_pos && to - s->io_pos <= (int64_t)s->ring.size) {
+        int64_t skip = to - s->io_pos;
         while (skip > 0) {
-            int n = ringRead(&g_ring, NULL, skip > (1 << 20) ? (1 << 20) : (int)skip);
+            int n = ringRead(&s->ring, NULL, skip > (1 << 20) ? (1 << 20) : (int)skip);
             if (n <= 0) break;
             skip -= n;
-            g_io_pos += n;
+            s->io_pos += n;
         }
-        if (g_io_pos == to) return to;
+        if (s->io_pos == to) return to;
     }
-    if (!fetchStart(to, 1)) return -1;
-    g_io_pos = to;
+    if (!fetchStart(s, to, 1)) return -1;
+    s->io_pos = to;
     return to;
 }
 
@@ -579,14 +607,15 @@ static void decoderClose(Decoder *d)
     memset(d, 0, sizeof *d);
 }
 
-static bool decoderOpen(Decoder *d, char *err, size_t err_size)
+static bool decoderOpen(Source *s, char *err, size_t err_size)
 {
+    Decoder *d = &s->d;
     memset(d, 0, sizeof *d);
-    bool single = g_stream.url_count == 1;
-    g_io_pos = g_ring.start;
+    bool single = s->stream.url_count == 1;
+    s->io_pos = s->ring.start;
     d->fmt = avformat_alloc_context();
     uint8_t *iobuf = av_malloc(64 * 1024);
-    d->io = avio_alloc_context(iobuf, 64 * 1024, 0, NULL, ioRead, NULL, single ? ioSeek : NULL);
+    d->io = avio_alloc_context(iobuf, 64 * 1024, 0, s, ioRead, NULL, single ? ioSeek : NULL);
     if (!d->fmt || !d->io) {
         snprintf(err, err_size, "out of memory");
         return false;
@@ -594,7 +623,7 @@ static bool decoderOpen(Decoder *d, char *err, size_t err_size)
     d->io->seekable = single ? AVIO_SEEKABLE_NORMAL : 0;
     d->fmt->pb = d->io;
     d->fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
-    const char *codec = g_stream.codec;
+    const char *codec = s->stream.codec;
     const AVInputFormat *hint = NULL;
     if (strcasecmp(codec, "flac") == 0) hint = av_find_input_format("flac");
     if (strncmp(codec, "mp4a", 4) == 0 || strcasecmp(codec, "aac") == 0) hint = av_find_input_format("mov");
@@ -640,14 +669,27 @@ static bool decoderOpen(Decoder *d, char *err, size_t err_size)
     }
     d->pkt = av_packet_alloc();
     d->frame = av_frame_alloc();
-
-    mutexLock(&g_lock);
     AVStream *st = d->fmt->streams[d->stream];
+    s->duration = st->duration > 0 && st->time_base.den ? st->duration * av_q2d(st->time_base) : s->track.duration;
+    s->base_s = 0;
+    s->frames_out = 0;
+    s->take_pts = false;
+    s->eof = false;
+    s->fifo_n = 0;
+    return true;
+}
+
+// Shows the source's format on the player.
+static void publishFormat(Source *s)
+{
+    Decoder *d = &s->d;
+    AVCodecParameters *par = d->fmt->streams[d->stream]->codecpar;
+    mutexLock(&g_lock);
     bool aac = par->codec_id == AV_CODEC_ID_AAC;
     snprintf(g_status.codec, sizeof g_status.codec, "%s",
              par->codec_id == AV_CODEC_ID_FLAC ? "FLAC" : aac ? "AAC" : avcodec_get_name(par->codec_id));
-    int bits = par->bits_per_raw_sample ? par->bits_per_raw_sample : g_stream.bit_depth;
-    int rate = par->sample_rate ? par->sample_rate : g_stream.sample_rate;
+    int bits = par->bits_per_raw_sample ? par->bits_per_raw_sample : s->stream.bit_depth;
+    int rate = par->sample_rate ? par->sample_rate : s->stream.sample_rate;
     char khz[16];
     snprintf(khz, sizeof khz, rate % 1000 ? "%.1f" : "%.0f", rate / 1000.0);
     if (aac || !bits) {
@@ -657,80 +699,59 @@ static bool decoderOpen(Decoder *d, char *err, size_t err_size)
     } else {
         snprintf(g_status.format, sizeof g_status.format, "%d-bit / %s kHz", bits, khz);
     }
-    snprintf(g_status.quality, sizeof g_status.quality, "%s", g_stream.quality);
-    if (st->duration > 0 && st->time_base.den) g_status.duration = st->duration * av_q2d(st->time_base);
+    snprintf(g_status.quality, sizeof g_status.quality, "%s", s->stream.quality);
+    if (s->duration > 0) g_status.duration = s->duration;
     mutexUnlock(&g_lock);
     LOG("player: decoding %s %s (%d ch)", g_status.codec, g_status.format, d->dec->ch_layout.nb_channels);
-    return true;
 }
 
 // Seeks the open decoder; for DASH it reopens at the right segment.
 // base_s receives the time playback restarts from.
-static bool doSeek(Decoder *d, double target, double *base_s)
+static bool doSeek(Source *s, double target, double *base_s)
 {
     flushAudio();
-    if (g_stream.url_count == 1) {
-        AVStream *st = d->fmt->streams[d->stream];
+    if (s->stream.url_count == 1) {
+        AVStream *st = s->d.fmt->streams[s->d.stream];
         int64_t ts = (int64_t)(target / av_q2d(st->time_base));
-        int rc = av_seek_frame(d->fmt, d->stream, ts, AVSEEK_FLAG_BACKWARD);
+        int rc = av_seek_frame(s->d.fmt, s->d.stream, ts, AVSEEK_FLAG_BACKWARD);
         if (rc < 0) {
             LOG("player: seek to %.1f failed: %s", target, av_err2str(rc));
             return false;
         }
-        avcodec_flush_buffers(d->dec);
+        avcodec_flush_buffers(s->d.dec);
         *base_s = -1;  // taken from the next frame's timestamp
         return true;
     }
     // DASH: the segment that holds target.
-    int segs = g_stream.url_count - 1, k = 0;
-    while (g_stream.seg_start && k + 1 < segs && g_stream.seg_start[k + 1] <= target) k++;
-    decoderClose(d);
-    if (!fetchStart(0, k + 1)) return false;
+    int segs = s->stream.url_count - 1, k = 0;
+    while (s->stream.seg_start && k + 1 < segs && s->stream.seg_start[k + 1] <= target) k++;
+    decoderClose(&s->d);
+    if (!fetchStart(s, 0, k + 1)) return false;
     char err[256];
-    if (!decoderOpen(d, err, sizeof err)) {
+    double keep = s->duration;
+    if (!decoderOpen(s, err, sizeof err)) {
         LOG("player: reopen after seek: %s", err);
         return false;
     }
-    *base_s = g_stream.seg_start ? g_stream.seg_start[k] : 0;
+    if (keep > 0) s->duration = keep;
+    *base_s = s->stream.seg_start ? s->stream.seg_start[k] : 0;
     return true;
 }
 
-// Decodes until the stream ends or what should play changes.
-// Returns 1 if the track ended by itself, 0 if interrupted, -1 on error.
-static int decodeTrack(Decoder *d, u32 generation)
+static void sourceClose(Source *s)
 {
-    double base_s = 0;  // time of the first frame since the last (re)start
-    u64 frames_out = 0;
-    bool take_pts = false;
-    for (;;) {
-        if (g_generation != generation || !g_running) return 0;
-        mutexLock(&g_lock);
-        bool paused = g_status.state == PLAYER_PAUSED;
-        double seek = g_seek_to;
-        g_seek_to = -1;
-        mutexUnlock(&g_lock);
-        if (seek >= 0) {
-            LOG("player: seek to %.1f s", seek);
-            double b = 0;
-            if (!doSeek(d, seek, &b)) return -1;
-            if (b < 0) {
-                take_pts = true;
-                base_s = seek;
-            } else {
-                base_s = b;
-                take_pts = false;
-            }
-            frames_out = 0;
-            mutexLock(&g_lock);
-            g_status.position = seek;
-            g_status.seeking = false;
-            mutexUnlock(&g_lock);
-            continue;
-        }
-        if (paused) {
-            svcSleepThread(20000000ull);
-            continue;
-        }
+    decoderClose(&s->d);
+    fetchStop(s);
+    s->fifo_n = 0;
+    s->eof = false;
+}
+
+// Decodes until the source holds want frames or its stream ends. false: interrupted.
+static bool sourceFill(Source *s, int want, u32 generation)
+{
+    Decoder *d = &s->d;
+    while (s->fifo_n < want && !s->eof) {
+        if (g_generation != generation || !g_running) return false;
         int rc = av_read_frame(d->fmt, d->pkt);
         if (rc < 0) {
             avcodec_send_packet(d->dec, NULL);  // drain
@@ -742,43 +763,309 @@ static int decodeTrack(Decoder *d, u32 generation)
             av_packet_unref(d->pkt);
         }
         while (avcodec_receive_frame(d->dec, d->frame) == 0) {
-            if (take_pts) {
+            if (s->take_pts) {
                 int64_t pts = d->frame->best_effort_timestamp;
-                if (pts != AV_NOPTS_VALUE) base_s = pts * av_q2d(d->fmt->streams[d->stream]->time_base);
-                take_pts = false;
+                if (pts != AV_NOPTS_VALUE) s->base_s = pts * av_q2d(d->fmt->streams[d->stream]->time_base);
+                s->take_pts = false;
             }
-            int want = (int)swr_get_out_samples(d->swr, d->frame->nb_samples);
-            if (want > d->out_cap) {
+            int max = (int)swr_get_out_samples(d->swr, d->frame->nb_samples);
+            if (max > d->out_cap) {
                 free(d->out);
-                d->out = malloc((size_t)want * 2 * sizeof(int16_t));
-                d->out_cap = d->out ? want : 0;
+                d->out = malloc((size_t)max * 2 * sizeof(int16_t));
+                d->out_cap = d->out ? max : 0;
             }
             uint8_t *outp = (uint8_t *)d->out;
             int got = swr_convert(d->swr, &outp, d->out_cap, (const uint8_t **)d->frame->extended_data,
                                   d->frame->nb_samples);
             if (got > 0) {
-                eqProcess(d->out, (size_t)got, g_out_rate);
-                applyGain(d->out, (size_t)got);
-                meterFeed(d->out, (size_t)got);
-                writePcm(d->out, (size_t)got);
-                frames_out += (u64)got;
-                u64 ahead = framesAhead();
-                double heard = base_s + (frames_out > ahead ? (double)(frames_out - ahead) : 0) / g_out_rate;
-                mutexLock(&g_lock);
-                if (g_seek_to < 0) g_status.position = heard;
-                if (g_ring.file_size > 0)
-                    g_status.buffered_pct = (int)((g_ring.start + (int64_t)g_ring.written) * 100 / g_ring.file_size);
-                else if (g_stream.url_count > 1)
-                    g_status.buffered_pct = 100;  // segments: not tracked
-                mutexUnlock(&g_lock);
+                applyGain(d->out, (size_t)got, s->gain);
+                if (s->fifo_n + got > s->fifo_cap) {
+                    int cap = (s->fifo_n + got) * 2;
+                    int16_t *m = realloc(s->fifo, (size_t)cap * 2 * sizeof(int16_t));
+                    if (m) s->fifo = m, s->fifo_cap = cap;
+                }
+                if (s->fifo_n + got <= s->fifo_cap) {
+                    memcpy(s->fifo + s->fifo_n * 2, d->out, (size_t)got * 2 * sizeof(int16_t));
+                    s->fifo_n += got;
+                }
             }
             av_frame_unref(d->frame);
-            if (g_generation != generation) return 0;
         }
         if (rc < 0) {
             if (rc != AVERROR_EOF) LOG("player: read_frame: %s", av_err2str(rc));
+            s->eof = true;
+        }
+    }
+    return true;
+}
+
+static int sourceTake(Source *s, int16_t *out, int n)
+{
+    if (n > s->fifo_n) n = s->fifo_n;
+    memcpy(out, s->fifo, (size_t)n * 2 * sizeof(int16_t));
+    memmove(s->fifo, s->fifo + n * 2, (size_t)(s->fifo_n - n) * 2 * sizeof(int16_t));
+    s->fifo_n -= n;
+    s->frames_out += (u64)n;
+    return n;
+}
+
+static double sourceTime(const Source *s) { return s->base_s + (double)s->frames_out / g_out_rate; }
+
+// ---------------------------------------------------------------- the next track
+
+// Near the end of a track the next one is opened on its own thread, so it can follow
+// without a gap (gapless) or fade in over the end (crossfade).
+enum { PREP_NONE, PREP_WORKING, PREP_READY, PREP_FAILED };
+static Thread g_prep_thread;
+static bool g_prep_running;
+static volatile int g_prep_state;
+static volatile bool g_prep_cancel;
+static bool g_gapless = true;
+static int g_crossfade;    // seconds, 0 = off
+static bool g_keep_tail;   // the last track ended by itself: what is queued of it plays out
+
+static void prepMain(void *arg)
+{
+    Source *s = arg;
+    char quality[24], err[256] = "";
+    mutexLock(&g_lock);
+    snprintf(quality, sizeof quality, "%s", g_quality);
+    mutexUnlock(&g_lock);
+    tidalStreamFree(&s->stream);
+    s->ring.file_size = 0;
+    bool ok = !g_prep_cancel && tidalStreamInfo(s->track.id, quality, &s->stream) && !g_prep_cancel;
+    if (ok) {
+        mutexLock(&g_lock);
+        s->gain = computeGain(&s->stream);
+        mutexUnlock(&g_lock);
+        ok = fetchStart(s, 0, 1) && !g_prep_cancel;
+    }
+    if (ok && !decoderOpen(s, err, sizeof err)) ok = false;
+    if (!ok) sourceClose(s);
+    LOG("player: next track %s: %s %s", s->track.title, ok ? "ready" : "not ready", err);
+    g_prep_state = ok ? PREP_READY : PREP_FAILED;
+}
+
+static void prepJoin(void)
+{
+    if (!g_prep_running) return;
+    threadWaitForExit(&g_prep_thread);
+    threadClose(&g_prep_thread);
+    g_prep_running = false;
+}
+
+static void prepStart(const Item *next)
+{
+    Source *s = NXT;
+    g_prep_state = PREP_FAILED;  // until it is under way
+    if (!s->ring.data) return;
+    sourceClose(s);
+    s->track = *next;
+    g_prep_cancel = false;
+    g_prep_state = PREP_WORKING;
+    if (R_FAILED(threadCreate(&g_prep_thread, prepMain, s, NULL, 0x80000, 0x2C, -2))) {
+        g_prep_state = PREP_FAILED;
+        return;
+    }
+    if (R_FAILED(threadStart(&g_prep_thread))) {
+        threadClose(&g_prep_thread);
+        g_prep_state = PREP_FAILED;
+        return;
+    }
+    g_prep_running = true;
+}
+
+// Drops the next track (and stops it, if a crossfade had started it).
+static void prepCancel(void)
+{
+    if (g_prep_running) {
+        g_prep_cancel = true;
+        while (g_prep_state == PREP_WORKING) {
+            ringAbort(&NXT->ring);
+            svcSleepThread(10000000ull);
+        }
+        prepJoin();
+    }
+    sourceClose(NXT);
+    g_prep_state = PREP_NONE;
+    g_prep_cancel = false;
+}
+
+// What plays when this track ends by itself, without moving to it. false: nothing, or not
+// known yet (a fresh shuffle at the end of the list).
+static bool peekNextLocked(Item *out)
+{
+    if (g_repeat == REPEAT_ONE) {
+        if (g_play_uq) *out = g_uq_item;
+        else if (g_index >= 0 && g_index < g_queue_count) *out = g_queue[g_index];
+        else return false;
+        return true;
+    }
+    if (g_uq_count) {
+        *out = g_uq[0];
+        return true;
+    }
+    if (g_pos + 1 < g_order_count) {
+        *out = g_queue[g_order[g_pos + 1]];
+        return true;
+    }
+    if (g_order_count && g_repeat == REPEAT_ALL && !g_shuffle) {
+        *out = g_queue[g_order[0]];
+        return true;
+    }
+    return false;
+}
+
+// The next track takes over. false: the queue changed since it was opened, so it's dropped.
+static bool beginNext(const char *how)
+{
+    Source *s = NXT;
+    prepJoin();
+    Item peek;
+    mutexLock(&g_lock);
+    bool ok = peekNextLocked(&peek) && strcmp(peek.id, s->track.id) == 0;
+    if (ok) {
+        if (g_repeat != REPEAT_ONE) advanceLocked(false);
+        g_status.from_queue = g_play_uq;
+        g_status.track = s->track;
+        g_status.index = g_pos;
+        g_status.count = g_queue_count;
+        g_status.position = 0;
+        g_status.duration = s->duration;
+        g_status.buffered_pct = 0;
+        g_status.error[0] = 0;
+    }
+    mutexUnlock(&g_lock);
+    g_prep_state = PREP_NONE;
+    if (!ok) {
+        LOG("player: the queue changed, %s dropped", s->track.title);
+        sourceClose(s);
+        return false;
+    }
+    LOG("player: [%s] %s - %s", how, s->track.title, s->track.subtitle);
+    publishFormat(s);
+    meterReset();
+    return true;
+}
+
+// Consecutive tracks of one album (a live or concept album): no crossfade, only gapless.
+static bool albumRun(const Source *a, const Source *b)
+{
+    return a->track.album_id[0] && strcmp(a->track.album_id, b->track.album_id) == 0 &&
+           a->track.disc == b->track.disc && a->track.track_no && b->track.track_no == a->track.track_no + 1;
+}
+
+// Plays until the list ends or what should play changes, moving on through the tracks that
+// were opened early. Returns 1 if the last track ended by itself, 0 if interrupted, -1 on error.
+#define MIX_FRAMES 1024
+static int playLoop(u32 generation)
+{
+    static int16_t mix[MIX_FRAMES * 2], inc[MIX_FRAMES * 2];
+    bool fading = false;
+    double fade_total = 0, fade_done = 0;  // frames
+    for (;;) {
+        if (g_generation != generation || !g_running) return 0;
+        Source *a = CUR, *b = NXT;
+        mutexLock(&g_lock);
+        bool paused = g_status.state == PLAYER_PAUSED;
+        double seek = g_seek_to;
+        g_seek_to = -1;
+        bool gapless = g_gapless;
+        int xf = g_crossfade;
+        mutexUnlock(&g_lock);
+        if (seek >= 0) {
+            if (fading) {  // the seek is in the track fading in: the old one stops now
+                sourceClose(a);
+                g_cur ^= 1;
+                a = CUR;
+                fading = false;
+            }
+            if (g_prep_state == PREP_FAILED) prepCancel();  // may be worth trying again later
+            LOG("player: seek to %.1f s", seek);
+            double base = 0;
+            if (!doSeek(a, seek, &base)) return -1;
+            a->fifo_n = 0;
+            a->eof = false;
+            a->frames_out = 0;
+            a->take_pts = base < 0;
+            a->base_s = base < 0 ? seek : base;
+            mutexLock(&g_lock);
+            g_status.position = seek;
+            g_status.seeking = false;
+            mutexUnlock(&g_lock);
+            continue;
+        }
+        if (paused) {
+            svcSleepThread(20000000ull);
+            continue;
+        }
+        double t = sourceTime(a), dur = a->duration;
+        if (!fading && (gapless || xf) && g_prep_state == PREP_NONE && dur > 0 && t > dur - xf - 20) {
+            Item next;
+            mutexLock(&g_lock);
+            bool have = peekNextLocked(&next);
+            mutexUnlock(&g_lock);
+            if (have) prepStart(&next);
+            else g_prep_state = PREP_FAILED;
+        }
+        if (xf && !fading && g_prep_state == PREP_READY && dur > 2 * xf && t >= dur - xf && !albumRun(a, b) &&
+            beginNext("crossfade")) {
+            fading = true;
+            fade_total = fmax((dur - t) * g_out_rate, g_out_rate * 0.5);
+            fade_done = 0;
+        }
+        if (!sourceFill(a, MIX_FRAMES, generation)) return 0;
+        int n = sourceTake(a, mix, MIX_FRAMES);
+        if (fading) {
+            if (n < MIX_FRAMES && a->eof) {  // ended early: the fade carries on over silence
+                memset(mix + n * 2, 0, (size_t)(MIX_FRAMES - n) * 2 * sizeof(int16_t));
+                n = MIX_FRAMES;
+            }
+            if (!sourceFill(b, n, generation)) return 0;
+            int m = sourceTake(b, inc, n);
+            if (m < n) memset(inc + m * 2, 0, (size_t)(n - m) * 2 * sizeof(int16_t));
+            for (int i = 0; i < n; i++) {
+                float k = (float)((fade_done + i) / fade_total);
+                if (k > 1.f) k = 1.f;
+                float ga = cosf(k * 1.5707963f), gb = sinf(k * 1.5707963f);  // equal power
+                for (int c = 0; c < 2; c++) {
+                    float v = mix[2 * i + c] * ga + inc[2 * i + c] * gb;
+                    mix[2 * i + c] = (int16_t)(v > 32767.f ? 32767.f : v < -32768.f ? -32768.f : v);
+                }
+            }
+            fade_done += n;
+        }
+        if (n > 0) {
+            eqProcess(mix, (size_t)n, g_out_rate);
+            meterFeed(mix, (size_t)n);
+            writePcm(mix, (size_t)n);
+            Source *shown = fading ? b : a;
+            u64 ahead = framesAhead();
+            double heard = shown->base_s + (shown->frames_out > ahead ? (double)(shown->frames_out - ahead) : 0) / g_out_rate;
+            mutexLock(&g_lock);
+            if (g_seek_to < 0) g_status.position = heard;
+            if (shown->ring.file_size > 0)
+                g_status.buffered_pct = (int)((shown->ring.start + (int64_t)shown->ring.written) * 100 / shown->ring.file_size);
+            else if (shown->stream.url_count > 1)
+                g_status.buffered_pct = 100;  // segments: not tracked
+            mutexUnlock(&g_lock);
+        }
+        if (fading && fade_done >= fade_total) {
+            sourceClose(a);
+            g_cur ^= 1;
+            fading = false;
+            continue;
+        }
+        if (n == 0 && a->eof) {
             submitFill();
-            return g_ring.failed ? -1 : 1;
+            if (a->ring.failed) return -1;
+            while (g_prep_state == PREP_WORKING && g_generation == generation && g_running) svcSleepThread(10000000ull);
+            if (g_prep_state == PREP_READY && beginNext("gapless")) {
+                sourceClose(a);
+                g_cur ^= 1;
+                continue;
+            }
+            return 1;
         }
     }
 }
@@ -803,51 +1090,63 @@ static void playIndex(int index, u32 generation)
     g_status.format[0] = g_status.codec[0] = g_status.quality[0] = 0;
     g_status.buffered_pct = 0;
     g_status.state = PLAYER_LOADING;
+    g_status.ended = false;
     g_status.error[0] = 0;
     g_seek_to = -1;
+    double resume = g_resume_at;
+    g_resume_at = 0;
+    if (resume > 0) g_status.position = resume;
+    bool keep = g_keep_tail;
+    g_keep_tail = false;
     char quality[24];
     snprintf(quality, sizeof quality, "%s", g_quality);
     mutexUnlock(&g_lock);
 
     LOG("player: [%s%d/%d] %s - %s", g_play_uq ? "queue, " : "", index + 1, g_queue_count, track.title, track.subtitle);
-    flushAudio();
-    tidalStreamFree(&g_stream);
-    g_ring.file_size = 0;
-    if (!tidalStreamInfo(track.id, quality, &g_stream)) {
-        setState(PLAYER_ERROR, g_stream.error);
+    prepCancel();
+    if (!keep) flushAudio();  // after a track ends by itself its last moments still play
+    Source *s = CUR;
+    sourceClose(s);
+    tidalStreamFree(&s->stream);
+    s->ring.file_size = 0;
+    s->track = track;
+    if (!tidalStreamInfo(track.id, quality, &s->stream)) {
+        setState(PLAYER_ERROR, s->stream.error);
         return;
     }
     if (g_generation != generation) return;
     mutexLock(&g_lock);
-    computeGain(&g_stream);
+    s->gain = computeGain(&s->stream);
     mutexUnlock(&g_lock);
     meterReset();
-    if (!fetchStart(0, 1)) {
+    if (!fetchStart(s, 0, 1)) {
         setState(PLAYER_ERROR, "could not start the download");
         return;
     }
-    Decoder d;
     char err[256] = "";
-    if (!decoderOpen(&d, err, sizeof err)) {
+    if (!decoderOpen(s, err, sizeof err)) {
         LOG("player: %s", err);
-        decoderClose(&d);
-        fetchStop();
+        sourceClose(s);
         setState(PLAYER_ERROR, err);
         return;
     }
+    publishFormat(s);
     mutexLock(&g_lock);
+    if (resume > 0 && g_seek_to < 0) g_seek_to = resume;
     if (g_status.state == PLAYER_LOADING) g_status.state = PLAYER_PLAYING;
     mutexUnlock(&g_lock);
-    int ended = decodeTrack(&d, generation);
-    decoderClose(&d);
-    fetchStop();
+    int ended = playLoop(generation);
+    sourceClose(CUR);
+    prepCancel();
     if (ended == 1 && g_generation == generation) {
         LOG("player: track ended at %.1f s", g_status.position);
         mutexLock(&g_lock);
         if (g_repeat == REPEAT_ONE || advanceLocked(false)) {
             g_command = CMD_LOAD;
+            g_keep_tail = true;
         } else {
             g_status.state = PLAYER_STOPPED;
+            g_status.ended = true;
         }
         mutexUnlock(&g_lock);
     } else if (ended < 0 && g_generation == generation) {
@@ -862,10 +1161,17 @@ static void playerMain(void *arg)
         mutexLock(&g_lock);
         int cmd = g_command;
         g_command = CMD_NONE;
+        g_decoding = cmd == CMD_LOAD;
         int index = g_index;
         u32 gen = g_generation;
         mutexUnlock(&g_lock);
-        if (cmd == CMD_LOAD) playIndex(index, gen);
+        if (cmd == CMD_LOAD) {
+            playIndex(index, gen);
+            mutexLock(&g_lock);
+            g_decoding = false;
+            condvarWakeAll(&g_idle);
+            mutexUnlock(&g_lock);
+        }
         else svcSleepThread(20000000ull);
     }
 }
@@ -875,11 +1181,16 @@ static void playerMain(void *arg)
 bool playerInit(void)
 {
     mutexInit(&g_lock);
+    condvarInit(&g_idle);
     mutexInit(&g_tap_lock);
-    mutexInit(&g_ring.lock);
-    condvarInit(&g_ring.cv);
-    g_ring.data = malloc(RING_SIZE);
-    if (!g_ring.data) return false;
+    for (int i = 0; i < 2; i++) {
+        mutexInit(&g_src[i].ring.lock);
+        condvarInit(&g_src[i].ring.cv);
+        g_src[i].ring.data = malloc(RING_SIZE);
+        g_src[i].gain = 1 << 15;
+    }
+    if (!g_src[0].ring.data) return false;
+    if (!g_src[1].ring.data) LOG("player: no memory for a second track: gapless and crossfade are off");
     for (int i = 0; i < AUDIO_BUFFERS; i++) {
         g_buf_mem[i] = memalign(0x1000, BUFFER_ALLOC);
         if (!g_buf_mem[i]) return false;
@@ -912,21 +1223,23 @@ void playerExit(void)
     if (g_running) {
         g_running = false;
         g_generation++;
-        mutexLock(&g_ring.lock);
-        g_ring.abort = true;
-        condvarWakeAll(&g_ring.cv);
-        mutexUnlock(&g_ring.lock);
+        ringAbort(&g_src[0].ring);
+        ringAbort(&g_src[1].ring);
         threadWaitForExit(&g_thread);
         threadClose(&g_thread);
     }
-    fetchStop();
+    prepCancel();
     audoutStopAudioOut();
     audoutExit();
-    tidalStreamFree(&g_stream);
     free(g_queue);
     free(g_order);
     free(g_uq);
-    free(g_ring.data);
+    for (int i = 0; i < 2; i++) {
+        sourceClose(&g_src[i]);
+        tidalStreamFree(&g_src[i].stream);
+        free(g_src[i].ring.data);
+        free(g_src[i].fifo);
+    }
     for (int i = 0; i < AUDIO_BUFFERS; i++) free(g_buf_mem[i]);
 }
 
@@ -934,10 +1247,10 @@ void playerExit(void)
 static void interruptLocked(void)
 {
     g_generation++;
-    mutexLock(&g_ring.lock);
-    g_ring.abort = true;
-    condvarWakeAll(&g_ring.cv);
-    mutexUnlock(&g_ring.lock);
+    g_keep_tail = false;
+    g_restored = false;
+    ringAbort(&g_src[0].ring);
+    ringAbort(&g_src[1].ring);
 }
 
 void playerPlayList(const Item *items, int count, int start)
@@ -957,6 +1270,7 @@ void playerPlayList(const Item *items, int count, int start)
     g_status.context[0] = 0;
     g_command = CMD_LOAD;
     g_status.state = PLAYER_LOADING;
+    g_status.ended = false;
     interruptLocked();
     mutexUnlock(&g_lock);
 }
@@ -964,7 +1278,13 @@ void playerPlayList(const Item *items, int count, int start)
 void playerToggle(void)
 {
     mutexLock(&g_lock);
-    if (g_status.state == PLAYER_PLAYING) g_status.state = PLAYER_PAUSED;
+    if (g_restored) {  // the track from the last run opens now, at its place
+        g_resume_at = g_status.position;
+        g_command = CMD_LOAD;
+        g_status.state = PLAYER_LOADING;
+        g_status.ended = false;
+        interruptLocked();
+    } else if (g_status.state == PLAYER_PLAYING) g_status.state = PLAYER_PAUSED;
     else if (g_status.state == PLAYER_PAUSED) g_status.state = PLAYER_PLAYING;
     else if (g_status.state == PLAYER_STOPPED || g_status.state == PLAYER_ERROR) {
         // At the end of the list, tracks queued since then play first.
@@ -983,6 +1303,7 @@ void playerNext(void)
     if (advanceLocked(true)) {
         g_command = CMD_LOAD;
         g_status.state = PLAYER_LOADING;
+        g_status.ended = false;
         interruptLocked();
     }
     mutexUnlock(&g_lock);
@@ -998,12 +1319,14 @@ void playerPrev(void)
         gotoPosLocked(g_pos);
         g_command = CMD_LOAD;
         g_status.state = PLAYER_LOADING;
+        g_status.ended = false;
         interruptLocked();
     } else if (g_queue_count || g_play_uq) {
         if (g_status.position < 3.0 && !g_play_uq && (g_pos > 0 || g_repeat == REPEAT_ALL)) {
             gotoPosLocked(g_pos > 0 ? g_pos - 1 : g_order_count - 1);
             g_command = CMD_LOAD;
             g_status.state = PLAYER_LOADING;
+            g_status.ended = false;
             interruptLocked();
         } else if (g_status.state == PLAYER_PLAYING || g_status.state == PLAYER_PAUSED) {
             g_seek_to = 0;  // back to the start of this one
@@ -1019,9 +1342,33 @@ void playerPrev(void)
 void playerStop(void)
 {
     mutexLock(&g_lock);
+    g_command = CMD_NONE;
     g_status.state = PLAYER_STOPPED;
     interruptLocked();
+    while (g_decoding) condvarWait(&g_idle, &g_lock);
+    g_command = CMD_NONE;
+    g_status.state = PLAYER_STOPPED;
+    if (g_running) flushAudio();
     mutexUnlock(&g_lock);
+}
+
+void playerResetAccount(void)
+{
+    playerStop();
+    mutexLock(&g_lock);
+    free(g_queue);
+    free(g_order);
+    free(g_uq);
+    g_queue = g_uq = NULL;
+    g_order = NULL;
+    g_queue_count = g_order_count = g_uq_count = g_uq_cap = g_pos = g_index = 0;
+    g_play_uq = false;
+    g_uq_item = (Item){0};
+    g_status = (PlayerStatus){0};
+    mutexUnlock(&g_lock);
+    mutexLock(&g_tap_lock);
+    g_tap_written = 0;
+    mutexUnlock(&g_tap_lock);
 }
 
 void playerSeek(double seconds)
@@ -1056,6 +1403,20 @@ void playerSetShuffle(bool on)
     mutexUnlock(&g_lock);
 }
 
+void playerSetGapless(bool on)
+{
+    mutexLock(&g_lock);
+    g_gapless = on;
+    mutexUnlock(&g_lock);
+}
+
+void playerSetCrossfade(int seconds)
+{
+    mutexLock(&g_lock);
+    g_crossfade = seconds < 0 ? 0 : seconds > 12 ? 12 : seconds;
+    mutexUnlock(&g_lock);
+}
+
 void playerSetRepeat(int mode)
 {
     mutexLock(&g_lock);
@@ -1068,7 +1429,7 @@ void playerSetNormalise(int mode)
 {
     mutexLock(&g_lock);
     g_norm = mode;
-    computeGain(&g_stream);  // takes effect on the track playing now
+    CUR->gain = computeGain(&CUR->stream);  // takes effect on the track playing now
     mutexUnlock(&g_lock);
 }
 
@@ -1127,14 +1488,14 @@ void playerQueueJump(int section, int index)
     if (go) {
         g_command = CMD_LOAD;
         g_status.state = PLAYER_LOADING;
+        g_status.ended = false;
         interruptLocked();
     }
     mutexUnlock(&g_lock);
 }
 
-void playerQueueRemove(int section, int index)
+static void queueRemoveLocked(int section, int index)
 {
-    mutexLock(&g_lock);
     if (section == QUEUE_USER) {
         uqRemoveLocked(index, 1);
     } else if (index >= 0 && index < upcomingLocked()) {
@@ -1149,7 +1510,33 @@ void playerQueueRemove(int section, int index)
         if (g_index > qi) g_index--;
         g_status.count = g_queue_count;
     }
+}
+
+void playerQueueRemove(int section, int index)
+{
+    mutexLock(&g_lock);
+    queueRemoveLocked(section, index);
     mutexUnlock(&g_lock);
+}
+
+bool playerQueueNext(int section, int index, const char *id)
+{
+    mutexLock(&g_lock);
+    bool moved = false;
+    if (index >= 0 && section == QUEUE_USER && index < g_uq_count && !strcmp(g_uq[index].id, id)) {
+        Item item = g_uq[index];
+        memmove(g_uq + 1, g_uq, (size_t)index * sizeof(Item));
+        g_uq[0] = item;
+        moved = true;
+    } else if (index >= 0 && section == QUEUE_CONTEXT && index < upcomingLocked()) {
+        Item *item = &g_queue[g_order[g_pos + 1 + index]];
+        if (!strcmp(item->id, id) && uqInsertLocked(item, 1, 0)) {
+            queueRemoveLocked(section, index);
+            moved = true;
+        }
+    }
+    mutexUnlock(&g_lock);
+    return moved;
 }
 
 void playerQueueMove(int section, int index, int dir)
@@ -1180,7 +1567,135 @@ void playerQueueClear(void)
 {
     mutexLock(&g_lock);
     uqRemoveLocked(0, g_uq_count);
+    // The rest of the list too; the track playing carries on (a next track opened early
+    // for gapless no longer matches, so it is dropped).
+    int n = upcomingLocked();
+    if (n > 0) {
+        int keep = g_pos + 1;
+        bool *gone = calloc((size_t)g_queue_count, sizeof(bool));
+        if (gone) {
+            for (int p = keep; p < g_order_count; p++) gone[g_order[p]] = true;
+            int *map = malloc(sizeof(int) * (size_t)g_queue_count);
+            int k = 0;
+            for (int i = 0; map && i < g_queue_count; i++) {
+                map[i] = gone[i] ? -1 : k;
+                if (!gone[i]) g_queue[k++] = g_queue[i];
+            }
+            if (map) {
+                for (int p = 0; p < keep; p++) g_order[p] = map[g_order[p]];
+                g_order_count = keep;
+                g_queue_count = k;
+                if (!g_play_uq || g_index < g_queue_count) g_index = g_order[g_pos];
+                g_status.count = g_queue_count;
+            }
+            free(map);
+            free(gone);
+        }
+    }
+    LOG("player: queue cleared (%d from the list)", n);
     mutexUnlock(&g_lock);
+}
+
+// ---------------------------------------------------------------- saved between runs
+
+#define SAVE_MAGIC 0x51325753u  // "SW2Q"
+typedef struct {
+    u32 magic, version, item_size;
+    int queue_count, order_count, pos, index, uq_count;
+    bool play_uq, shuffle;
+    double position;
+    char context[128];
+    Item uq_item, track;
+} SaveHead;
+
+void playerSave(const char *path)
+{
+    mutexLock(&g_lock);
+    SaveHead h = {.magic = SAVE_MAGIC, .version = 1, .item_size = sizeof(Item)};
+    h.queue_count = g_queue_count;
+    h.order_count = g_order ? g_order_count : 0;
+    h.pos = g_pos;
+    h.index = g_index;
+    h.uq_count = g_uq_count;
+    h.play_uq = g_play_uq;
+    h.shuffle = g_shuffle;
+    h.position = g_status.position;
+    snprintf(h.context, sizeof h.context, "%s", g_status.context);
+    h.uq_item = g_uq_item;
+    h.track = g_status.track;
+    bool any = h.track.id[0] && (g_play_uq || g_queue_count);
+    char tmp[300];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = any ? fopen(tmp, "wb") : NULL;
+    bool ok = f && fwrite(&h, sizeof h, 1, f) == 1 &&
+              fwrite(g_queue, sizeof(Item), (size_t)h.queue_count, f) == (size_t)h.queue_count &&
+              fwrite(g_order, sizeof(int), (size_t)h.order_count, f) == (size_t)h.order_count &&
+              fwrite(g_uq, sizeof(Item), (size_t)h.uq_count, f) == (size_t)h.uq_count;
+    mutexUnlock(&g_lock);
+    if (f) ok = fclose(f) == 0 && ok;
+    remove(path);
+    if (ok) ok = rename(tmp, path) == 0;
+    else remove(tmp);
+    LOG("player: %s", !any ? "nothing to save" : ok ? "saved the queue" : "couldn't save the queue");
+}
+
+bool playerRestore(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    SaveHead h;
+    bool ok = fread(&h, sizeof h, 1, f) == 1 && h.magic == SAVE_MAGIC && h.version == 1 &&
+              h.item_size == sizeof(Item) && h.queue_count >= 0 && h.queue_count < 100000 && h.uq_count >= 0 &&
+              h.uq_count < 100000 && h.order_count >= 0 && h.order_count <= h.queue_count && h.track.id[0];
+    Item *q = NULL, *uq = NULL;
+    int *order = NULL;
+    if (ok) {
+        q = malloc(sizeof(Item) * (size_t)(h.queue_count + 1));
+        order = malloc(sizeof(int) * (size_t)(h.queue_count + 1));
+        uq = malloc(sizeof(Item) * (size_t)(h.uq_count + 1));
+        ok = q && order && uq && fread(q, sizeof(Item), (size_t)h.queue_count, f) == (size_t)h.queue_count &&
+             fread(order, sizeof(int), (size_t)h.order_count, f) == (size_t)h.order_count &&
+             fread(uq, sizeof(Item), (size_t)h.uq_count, f) == (size_t)h.uq_count;
+        for (int i = 0; ok && i < h.order_count; i++) ok = order[i] >= 0 && order[i] < h.queue_count;
+        if (ok && !h.play_uq) ok = h.pos >= 0 && h.pos < h.order_count;
+    }
+    fclose(f);
+    if (!ok) {
+        free(q);
+        free(order);
+        free(uq);
+        LOG("player: the saved queue couldn't be read");
+        return false;
+    }
+    mutexLock(&g_lock);
+    free(g_queue);
+    free(g_order);
+    free(g_uq);
+    g_queue = q;
+    g_queue_count = h.queue_count;
+    g_order = order;
+    g_order_count = h.order_count;
+    g_pos = h.pos >= 0 && h.pos < h.order_count ? h.pos : 0;
+    g_index = h.order_count ? g_order[g_pos] : 0;
+    g_uq = uq;
+    g_uq_count = g_uq_cap = h.uq_count;
+    g_play_uq = h.play_uq;
+    g_uq_item = h.uq_item;
+    g_shuffle = h.shuffle;
+    g_status.shuffle = g_shuffle;
+    g_status.track = h.track;
+    g_status.position = h.position > 0 ? h.position : 0;
+    g_status.duration = h.track.duration;
+    g_status.from_queue = g_play_uq;
+    g_status.index = g_pos;
+    g_status.count = g_queue_count;
+    snprintf(g_status.context, sizeof g_status.context, "%s", h.context);
+    uqStatusLocked();
+    g_status.state = PLAYER_PAUSED;
+    g_restored = true;
+    mutexUnlock(&g_lock);
+    LOG("player: restored the queue (%d + %d tracks) at %.0f s", h.queue_count, h.uq_count, h.position);
+    return true;
 }
 
 void playerStatus(PlayerStatus *out)

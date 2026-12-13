@@ -20,7 +20,6 @@
 #define HARNESS_HTTP_PORT 28300
 #define HARNESS_BEACON_PORT 28301
 #define APP_DIR "sdmc:/switch/sw2tide"
-#define APP_NRO APP_DIR "/sw2tide.nro"
 
 void harnessInit(const char *version);
 void harnessExit(void);

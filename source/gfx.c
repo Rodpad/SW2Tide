@@ -1,6 +1,7 @@
 #include "gfx.h"
 
 #include <switch.h>
+#include <arm_neon.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -509,6 +510,26 @@ static bool fbOpenUpTo(int w)
     return false;
 }
 
+// The largest canvas the screen wants now: 1080p handheld, and docked whatever
+// the TV is set to (4K when the system reports 4K or reports nothing useful).
+static int g_cap_w = 3840;
+static int displayWantW(bool log)
+{
+    AppletOperationMode mode = appletGetOperationMode();
+    s32 dw = 0, dh = 0;
+    Result rc = appletGetDefaultDisplayResolution(&dw, &dh);
+    int want;
+    if (mode == AppletOperationMode_Handheld) want = 1920;
+    else if (R_FAILED(rc) || dw <= 0) want = 3840;
+    else if (dw <= 1280) want = 1280;
+    else if (dw <= 1920) want = 1920;
+    else want = 3840;
+    if (log)
+        LOG("gfx: display mode %s, default resolution %dx%d (rc 0x%x) -> up to %d wide",
+            mode == AppletOperationMode_Handheld ? "handheld" : "docked", dw, dh, rc, want);
+    return want;
+}
+
 bool gfxInit(void)
 {
     const char *files[2] = {"romfs:/font_regular.ttf", "romfs:/font_bold.ttf"};
@@ -520,7 +541,8 @@ bool gfxInit(void)
         if (!g_fonts[i].ok) LOG("gfx: font %s did not load", files[i]);
     }
     helpersStart();
-    if (fbOpenUpTo(3840)) {
+    g_cap_w = displayWantW(true);
+    if (fbOpenUpTo(g_cap_w)) {
         g_full_w = g_w;
         g_full_h = g_h;
     } else {  // no screen at all: keep a 720p canvas for the harness
@@ -532,12 +554,8 @@ bool gfxInit(void)
     return g_fb_ok && g_canvas;
 }
 
-void gfxSetLowRes(bool low)
+static void fbReopen(int want)
 {
-    if (!g_fb_ok || low == g_low) return;
-    g_low = low;
-    int want = low ? 1920 : g_full_w;
-    if (want == g_w || (low && want > g_w)) return;
     fbClose();
     if (!fbOpenUpTo(want) && !fbOpenUpTo(1280)) {  // no screen left: keep drawing somewhere
         g_w = SCREEN_W;
@@ -546,6 +564,36 @@ void gfxSetLowRes(bool low)
         g_canvas = calloc((size_t)g_w * g_h, 4);
     }
     memset(g_canvas, 0, (size_t)g_w * g_h * 4);
+}
+
+bool gfxDisplayPoll(void)
+{
+    static int frames;
+    if (!g_fb_ok || ++frames < 30) return false;  // about twice a second
+    frames = 0;
+    int want = displayWantW(false);
+    if (want == g_cap_w) return false;
+    displayWantW(true);
+    g_cap_w = want;
+    gfxSnapshotDrop();
+    fbReopen(g_low && want > 1920 ? 1920 : want);
+    if (!g_low) {
+        g_full_w = g_w;
+        g_full_h = g_h;
+    } else {
+        g_full_w = want;  // opened at this size when the visualiser lets go
+        g_full_h = want * 9 / 16;
+    }
+    return true;
+}
+
+void gfxSetLowRes(bool low)
+{
+    if (!g_fb_ok || low == g_low) return;
+    g_low = low;
+    int want = low ? 1920 : g_full_w;
+    if (want == g_w || (low && want > g_w)) return;
+    fbReopen(want);
 }
 
 void gfxExit(void)
@@ -654,26 +702,107 @@ static void fillReal(int x0, int y0, int x1, int y1, uint32_t color, int alpha)
     fillRows(x0, y0, x1, y1, color, alpha);
 }
 
+// Panel grain: fills in g_noise_col (the theme's panel colour) copy a precomputed 128x128 tile of
+// that colour with a little noise, fixed to the screen, so panels don't look flat. Copying the tile
+// costs about what a plain fill does.
+#define NOISE_N 256
+#define NOISE_SLOTS 3
+static uint32_t g_noise_col[NOISE_SLOTS], g_noise_made_for[NOISE_SLOTS];
+static int g_noise_made_amt[NOISE_SLOTS];
+static uint32_t g_noise_tiles[NOISE_SLOTS][NOISE_N * NOISE_N];
+static float *g_grain;  // the grain itself, made once: unit spread, wraps at the edges
+
+// OS-style panel noise (like macOS/Windows material grain): plain per-pixel white noise, evenly
+// spread with no clumps, softening or specks, every channel moving together (no colour speckle),
+// scaled to a spread of 1. Fine and quiet; it only stops big flat areas looking flat.
+static void makeGrain(void)
+{
+    const int n = NOISE_N;
+    g_grain = malloc(sizeof(float) * n * n);
+    if (!g_grain) return;
+    uint32_t seed = 0x2545f491u;
+    for (int i = 0; i < n * n; i++) {
+        seed ^= seed << 13, seed ^= seed >> 17, seed ^= seed << 5;
+        g_grain[i] = ((seed & 0xffff) / 65535.f * 2.f - 1.f) * 1.7320508f;  // uniform, spread 1
+    }
+}
+
+void gfxSetPanelNoise(int slot, uint32_t color, int amount)
+{
+    if (slot < 0 || slot >= NOISE_SLOTS) return;
+    if (!g_grain) makeGrain();
+    g_noise_col[slot] = amount > 0 && g_grain ? color : 0;
+    if (!g_noise_col[slot] || (color == g_noise_made_for[slot] && amount == g_noise_made_amt[slot])) return;
+    g_noise_made_for[slot] = color, g_noise_made_amt[slot] = amount;
+    uint32_t *tile = g_noise_tiles[slot];
+    // amount (tenths of a level) is the old triangular noise's reach; the same spread is 0.41 of it.
+    float spread = amount * 0.041f;
+    int r = color & 255, g = (color >> 8) & 255, b = (color >> 16) & 255;
+    for (int i = 0; i < NOISE_N * NOISE_N; i++) {
+        int d = (int)lroundf(g_grain[i] * spread);
+        int rr = r + d, gg = g + d, bb = b + d;
+        rr = rr < 0 ? 0 : rr > 255 ? 255 : rr;
+        gg = gg < 0 ? 0 : gg > 255 ? 255 : gg;
+        bb = bb < 0 ? 0 : bb > 255 ? 255 : bb;
+        tile[i] = RGB(rr, gg, bb);
+    }
+}
+
 static void fillRows(int x0, int y0, int x1, int y1, uint32_t color, int alpha)
 {
+    int ns = -1;
+    if (alpha >= 255)
+        for (int i = 0; i < NOISE_SLOTS; i++)
+            if (g_noise_col[i] && color == g_noise_col[i]) ns = i;
+    if (ns >= 0) {
+        for (int y = y0; y < y1; y++) {
+            uint32_t *row = g_canvas + (size_t)y * g_w;
+            const uint32_t *t = g_noise_tiles[ns] + (y & (NOISE_N - 1)) * NOISE_N;
+            for (int x = x0; x < x1;) {
+                int tx = x & (NOISE_N - 1), n = NOISE_N - tx;
+                if (n > x1 - x) n = x1 - x;
+                memcpy(row + x, t + tx, (size_t)n * 4);
+                x += n;
+            }
+        }
+        return;
+    }
     for (int y = y0; y < y1; y++) {
         uint32_t *row = g_canvas + (size_t)y * g_w;
-        if (alpha >= 255)
-            for (int x = x0; x < x1; x++) row[x] = color;
-        else
+        if (alpha >= 255) {
+            int x = x0;
+            uint32x4_t pixels = vdupq_n_u32(color);
+            for (; x + 16 <= x1; x += 16) {
+                vst1q_u32(row + x, pixels);
+                vst1q_u32(row + x + 4, pixels);
+                vst1q_u32(row + x + 8, pixels);
+                vst1q_u32(row + x + 12, pixels);
+            }
+            for (; x < x1; x++) row[x] = color;
+        } else
             for (int x = x0; x < x1; x++) row[x] = blend(row[x], color, alpha);
     }
 }
 
+#define AA_SUB 4
+static struct {
+    bool on, erase;
+    int x0, y0, x1, y1, w;
+    uint8_t *cov;
+    size_t cap;
+} g_aa;
+static void rectAA(float x0, float y0, float x1, float y1, uint32_t color);
 void gfxRect(int x, int y, int w, int h, uint32_t color)
 {
     if (w <= 0 || h <= 0) return;
+    if (g_aa.on) return rectAA(x * g_s, y * g_s, (x + w) * g_s, (y + h) * g_s, color);
     fillReal(P(x), P(y), P(x + w), P(y + h), color, 255);
 }
 
 void gfxRectF(float x, float y, float w, float h, uint32_t color)
 {
     if (w <= 0 || h <= 0) return;
+    if (g_aa.on) return rectAA(x * g_s, y * g_s, (x + w) * g_s, (y + h) * g_s, color);
     fillReal(P(x), P(y), P(x + w), P(y + h), color, 255);
 }
 
@@ -683,40 +812,129 @@ void gfxRectAlpha(int x, int y, int w, int h, uint32_t color, int alpha)
     fillReal(P(x), P(y), P(x + w), P(y + h), color, alpha);
 }
 
-// Rounded rectangle in real pixels; corners are anti-aliased.
+// ---- smooth edges: shapes are worked out on AA_SUB sub-rows of each pixel row, and the
+// share of each edge pixel they cover sets its opacity. Between gfxAABegin and gfxAAEnd they
+// build a coverage mask instead (adding to it, or cutting it), so shapes that touch, like a
+// fan of triangles, blend as one without seams; gfxAAEnd paints it in one colour.
+
+// One real pixel row of a shape, from its span on each sub-row (xa >= xb: none there).
+static void rowAA(int y, const float *xa, const float *xb, uint32_t color)
+{
+    if (y < 0 || y >= g_h) return;
+    float lo = 1e9f, hi = -1e9f, in0 = -1e9f, in1 = 1e9f;
+    bool all = true;
+    for (int k = 0; k < AA_SUB; k++) {
+        if (xb[k] <= xa[k]) {
+            all = false;
+            continue;
+        }
+        lo = fminf(lo, xa[k]), hi = fmaxf(hi, xb[k]), in0 = fmaxf(in0, xa[k]), in1 = fminf(in1, xb[k]);
+    }
+    if (hi <= lo) return;
+    int p0 = (int)floorf(lo), p1 = (int)ceilf(hi), f0 = p1, f1 = p1;  // [f0, f1): fully covered
+    if (all && ceilf(in0) < floorf(in1)) f0 = (int)ceilf(in0), f1 = (int)floorf(in1);
+    int cx0 = g_aa.on ? g_aa.x0 : 0, cx1 = g_aa.on ? g_aa.x1 : g_w;
+    if (g_aa.on && (y < g_aa.y0 || y >= g_aa.y1)) return;
+    uint32_t *row = g_canvas + (size_t)y * g_w;
+    uint8_t *m = g_aa.on ? g_aa.cov + (size_t)(y - g_aa.y0) * g_aa.w - g_aa.x0 : NULL;
+    for (int px = p0 < cx0 ? cx0 : p0; px < p1 && px < cx1; px++) {
+        int a;
+        if (px >= f0 && px < f1) {
+            if (!g_aa.on) {  // the covered middle in one go
+                int e = f1 < cx1 ? f1 : cx1;
+                fillReal(px, y, e, y + 1, color, 255);
+                px = e - 1;
+                continue;
+            }
+            a = 255;
+        } else {
+            float c = 0;
+            for (int k = 0; k < AA_SUB; k++) {
+                float l = fmaxf(xa[k], (float)px), r = fminf(xb[k], px + 1.f);
+                if (r > l) c += r - l;
+            }
+            a = (int)(c * (255.f / AA_SUB) + 0.5f);
+            if (a <= 0) continue;
+        }
+        if (!g_aa.on) row[px] = blend(row[px], color, a);
+        else if (g_aa.erase) m[px] = m[px] > a ? (uint8_t)(m[px] - a) : 0;
+        else m[px] = m[px] + a > 255 ? 255 : (uint8_t)(m[px] + a);
+    }
+}
+
+void gfxAABegin(int x, int y, int w, int h)
+{
+    int x0 = P(x) - 1, y0 = P(y) - 1, x1 = P(x + w) + 1, y1 = P(y + h) + 1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > g_w) x1 = g_w;
+    if (y1 > g_h) y1 = g_h;
+    if (x1 <= x0 || y1 <= y0) return;
+    size_t need = (size_t)(x1 - x0) * (y1 - y0);
+    if (need > g_aa.cap) {
+        free(g_aa.cov);
+        g_aa.cov = malloc(need);
+        g_aa.cap = g_aa.cov ? need : 0;
+    }
+    if (!g_aa.cov) return;
+    memset(g_aa.cov, 0, need);
+    g_aa = (typeof(g_aa)){true, false, x0, y0, x1, y1, x1 - x0, g_aa.cov, g_aa.cap};
+}
+
+void gfxAAErase(bool on) { g_aa.erase = on; }
+
+void gfxAAEnd(uint32_t color)
+{
+    if (!g_aa.on) return;
+    g_aa.on = g_aa.erase = false;
+    for (int y = g_aa.y0; y < g_aa.y1; y++) {
+        const uint8_t *m = g_aa.cov + (size_t)(y - g_aa.y0) * g_aa.w;
+        uint32_t *row = g_canvas + (size_t)y * g_w + g_aa.x0;
+        for (int i = 0; i < g_aa.w; i++)
+            if (m[i]) row[i] = blend(row[i], color, m[i]);
+    }
+}
+
+// A rectangle with float real edges, for the mask.
+static void rectAA(float x0, float y0, float x1, float y1, uint32_t color)
+{
+    if (x1 <= x0 || y1 <= y0) return;
+    for (int y = (int)floorf(y0); y < (int)ceilf(y1); y++) {
+        float xa[AA_SUB], xb[AA_SUB];
+        for (int k = 0; k < AA_SUB; k++) {
+            float yc = y + (k + 0.5f) / AA_SUB;
+            bool in = yc >= y0 && yc < y1;
+            xa[k] = x0, xb[k] = in ? x1 : x0;
+        }
+        rowAA(y, xa, xb, color);
+    }
+}
+
+// Rounded rectangle in real pixels, with smooth edges all round.
 static void roundReal(int x0, int y0, int x1, int y1, float r, uint32_t color)
 {
     int w = x1 - x0, h = y1 - y0;
     if (w <= 0 || h <= 0) return;
     if (r * 2 > h) r = h / 2.f;
     if (r * 2 > w) r = w / 2.f;
-    int ri = (int)ceilf(r);
     for (int j = 0; j < h; j++) {
         int y = y0 + j;
         if (y < 0 || y >= g_h) continue;
-        float cy = j + 0.5f;  // pixel centre, from the top
-        float dy = cy < r ? r - cy : (cy > h - r ? cy - (h - r) : 0);
-        if (dy <= 0) {
-            fillReal(x0, y, x1, y + 1, color, 255);
-            continue;
+        float xa[AA_SUB], xb[AA_SUB];
+        bool straight = true;
+        for (int k = 0; k < AA_SUB; k++) {
+            float cy = j + (k + 0.5f) / AA_SUB;  // sub-row centre, from the top
+            float dy = cy < r ? r - cy : (cy > h - r ? cy - (h - r) : 0);
+            float in = 0;
+            if (dy > 0) {
+                float half = r * r - dy * dy;
+                in = r - (half > 0 ? sqrtf(half) : 0);
+                straight = false;
+            }
+            xa[k] = x0 + in, xb[k] = x1 - in;
         }
-        // Horizontal distance from the corner circle's centre to its edge on this row.
-        float half = r * r - dy * dy;
-        float ex = half > 0 ? sqrtf(half) : 0;  // edge, measured inward from r
-        float inner = r - ex;                   // where full coverage starts
-        int full0 = (int)ceilf(inner);
-        fillReal(x0 + full0, y, x1 - full0, y + 1, color, 255);
-        // Partial pixels at both ends of the row.
-        uint32_t *row = g_canvas + (size_t)y * g_w;
-        for (int k = 0; k < full0 && k < ri; k++) {
-            float cov = (float)(k + 1) - inner;  // covered part of this pixel
-            if (cov <= 0) continue;
-            if (cov > 1) cov = 1;
-            int a = (int)(cov * 255);
-            int xl = x0 + k, xr = x1 - 1 - k;
-            if (xl >= 0 && xl < g_w) row[xl] = blend(row[xl], color, a);
-            if (xr >= 0 && xr < g_w && xr != xl) row[xr] = blend(row[xr], color, a);
-        }
+        if (straight && !g_aa.on) fillReal(x0, y, x1, y + 1, color, 255);
+        else rowAA(y, xa, xb, color);
     }
 }
 
@@ -869,6 +1087,13 @@ int gfxTextFit(int x, int y, int px, int font, uint32_t color, const char *s, in
     return (int)lroundf(drawFitReal(P(x), P(y) + ascentReal(font, rpx), rpx, font, color, s, P(max_w)) / g_s);
 }
 
+// Same as gfxTextFit, with y in fractions of a logical pixel (to the real pixel): smooth scrolling.
+int gfxTextFitF(int x, float y, int px, int font, uint32_t color, const char *s, int max_w)
+{
+    int rpx = PX(px);
+    return (int)lroundf(drawFitReal(P(x), (int)lroundf(y * g_s) + ascentReal(font, rpx), rpx, font, color, s, P(max_w)) / g_s);
+}
+
 int gfxTextV(int x, int y, int h, int px, int font, uint32_t color, const char *s)
 {
     int rpx = PX(px);
@@ -940,18 +1165,44 @@ void gfxImage(int x, int y, int w, int h, const uint8_t *rgba, int iw, int ih)
 }
 
 // Scanline fill in real pixels: a pixel is filled when its centre is inside.
-static void triReal(float x0, float y0, float x1, float y1, float x2, float y2, uint32_t color)
+static void triReal(float x0, float y0, float x1, float y1, float x2, float y2, uint32_t color, int top, int bottom)
 {
     if (y1 < y0) { float t = x0; x0 = x1; x1 = t; t = y0; y0 = y1; y1 = t; }
     if (y2 < y0) { float t = x0; x0 = x2; x2 = t; t = y0; y0 = y2; y2 = t; }
     if (y2 < y1) { float t = x1; x1 = x2; x2 = t; t = y1; y1 = y2; y2 = t; }
     if (y2 <= y0) return;
+    if (g_aa.on) {  // into the mask: sub-row spans
+        float ls = (x2 - x0) / (y2 - y0), us = y1 > y0 ? (x1 - x0) / (y1 - y0) : 0, ds = y2 > y1 ? (x2 - x1) / (y2 - y1) : 0;
+        int ra = (int)floorf(y0), rb = (int)ceilf(y2);
+        if (ra < top) ra = top;
+        if (rb > bottom) rb = bottom;
+        for (int y = ra; y < rb; y++) {
+            float xa[AA_SUB], xb[AA_SUB];
+            for (int k = 0; k < AA_SUB; k++) {
+                float yc = y + (k + 0.5f) / AA_SUB;
+                if (yc < y0 || yc >= y2) {
+                    xa[k] = xb[k] = 0;
+                    continue;
+                }
+                float a = x0 + ls * (yc - y0), b = yc < y1 ? x0 + us * (yc - y0) : x1 + ds * (yc - y1);
+                xa[k] = a < b ? a : b, xb[k] = a < b ? b : a;
+            }
+            rowAA(y, xa, xb, color);
+        }
+        return;
+    }
     int ya = (int)ceilf(y0 - 0.5f), yb = (int)ceilf(y2 - 0.5f);
+    if (ya < top) ya = top;
+    if (yb > bottom) yb = bottom;
+    if (ya >= yb) return;
+    float long_slope = (x2 - x0) / (y2 - y0);
+    float upper_slope = y1 > y0 ? (x1 - x0) / (y1 - y0) : 0;
+    float lower_slope = y2 > y1 ? (x2 - x1) / (y2 - y1) : 0;
     for (int y = ya; y < yb; y++) {
         float yc = y + 0.5f;
-        float xa = x0 + (x2 - x0) * (yc - y0) / (y2 - y0), xb;
-        if (yc < y1) xb = y1 > y0 ? x0 + (x1 - x0) * (yc - y0) / (y1 - y0) : x1;
-        else xb = y2 > y1 ? x1 + (x2 - x1) * (yc - y1) / (y2 - y1) : x1;
+        float xa = x0 + long_slope * (yc - y0), xb;
+        if (yc < y1) xb = x0 + upper_slope * (yc - y0);
+        else xb = x1 + lower_slope * (yc - y1);
         if (xa > xb) { float t = xa; xa = xb; xb = t; }
         fillReal((int)ceilf(xa - 0.5f), y, (int)ceilf(xb - 0.5f), y + 1, color, 255);
     }
@@ -959,12 +1210,12 @@ static void triReal(float x0, float y0, float x1, float y1, float x2, float y2, 
 
 void gfxTri(int x0, int y0, int x1, int y1, int x2, int y2, uint32_t color)
 {
-    triReal(x0 * g_s, y0 * g_s, x1 * g_s, y1 * g_s, x2 * g_s, y2 * g_s, color);
+    triReal(x0 * g_s, y0 * g_s, x1 * g_s, y1 * g_s, x2 * g_s, y2 * g_s, color, 0, g_h);
 }
 
 void gfxTriF(float x0, float y0, float x1, float y1, float x2, float y2, uint32_t color)
 {
-    triReal(x0 * g_s, y0 * g_s, x1 * g_s, y1 * g_s, x2 * g_s, y2 * g_s, color);
+    triReal(x0 * g_s, y0 * g_s, x1 * g_s, y1 * g_s, x2 * g_s, y2 * g_s, color, 0, g_h);
 }
 
 void gfxLine(float x0, float y0, float x1, float y1, float thick, uint32_t color)
@@ -1016,55 +1267,372 @@ static inline void addPixel(int x, int y, uint32_t c)
 {
     if ((unsigned)x >= (unsigned)g_w || (unsigned)y >= (unsigned)g_h) return;
     uint32_t *p = g_canvas + (size_t)y * g_w + x;
-    uint32_t d = *p;
-    uint32_t r = d & 0xff, g = d & 0xff00, b = d & 0xff0000;
-    if ((c & 0xff) > r) r = c & 0xff;
-    if ((c & 0xff00) > g) g = c & 0xff00;
-    if ((c & 0xff0000) > b) b = c & 0xff0000;
-    *p = 0xff000000u | r | g | b;
+    uint8x8_t brighter = vmax_u8(vcreate_u8(*p), vcreate_u8(c));
+    *p = vget_lane_u32(vreinterpret_u32_u8(brighter), 0);
+}
+
+// Optical coverage is measured at physical pixel centres, including fractional endpoints.
+static void lightDisc(float cx, float cy, float radius, uint32_t color)
+{
+    float outer = radius + 0.5f, inner = fmaxf(0, radius - 0.5f);
+    int top = fmaxf(0, ceilf(cy - outer)), bottom = fminf(g_h - 1, floorf(cy + outer));
+    for (int y = top; y <= bottom; y++) {
+        float dy = y - cy, span = sqrtf(fmaxf(0, outer * outer - dy * dy));
+        int left = fmaxf(0, ceilf(cx - span)), right = fminf(g_w - 1, floorf(cx + span));
+        for (int x = left; x <= right; x++) {
+            float dx = x - cx, d2 = dx * dx + dy * dy;
+            int alpha = d2 <= inner * inner ? 255 : (int)((outer - sqrtf(d2)) * 255);
+            addPixel(x, y, blend(0, color, alpha));
+        }
+    }
+}
+
+void gfxDotLight(float cx, float cy, float r, uint32_t color)
+{
+    lightDisc(cx * g_s - 0.5f, cy * g_s - 0.5f, r * g_s, color);
+}
+
+// Draws only the part inside the clip rows top..bottom-1 and columns left..right-1, so several
+// threads can each draw one band of the screen.
+static bool g_stroke_soft;  // strokeLight draws a soft glow (bright on the line, fading to nothing at the edge)
+
+static inline uint32_t mixColour(uint32_t c0, uint32_t c1, int k)  // k 0..256
+{
+    uint32_t rb0 = c0 & 0xFF00FF, g0 = c0 & 0x00FF00, rb1 = c1 & 0xFF00FF, g1 = c1 & 0x00FF00;
+    uint32_t rb = (rb0 * (256 - k) + rb1 * k) >> 8 & 0xFF00FF, g = (g0 * (256 - k) + g1 * k) >> 8 & 0x00FF00;
+    return (c0 & 0xFF000000) | rb | g;
+}
+
+static void strokeLight(float x0, float y0, float x1, float y1, float thick, uint32_t color, float thick1,
+                        uint32_t color1, int top, int bottom, int left, int right)
+{
+    bool taper = thick1 > 0;
+    float r0 = thick * g_s * 0.5f, r1 = taper ? thick1 * g_s * 0.5f : r0;
+    float radius = fmaxf(r0, r1), outer = radius + 0.5f, inner = fmaxf(0, radius - 0.5f);
+    if (g_stroke_soft) inner = 0;
+    x0 = x0 * g_s - 0.5f;
+    y0 = y0 * g_s - 0.5f;
+    x1 = x1 * g_s - 0.5f;
+    y1 = y1 * g_s - 0.5f;
+    if (fmaxf(y0, y1) + outer < top || fminf(y0, y1) - outer >= bottom) return;
+    if (fmaxf(x0, x1) + outer < left || fminf(x0, x1) - outer >= right) return;
+    bool steep = fabsf(y1 - y0) > fabsf(x1 - x0);
+    float a = steep ? y0 : x0, b = steep ? x0 : y0;
+    float end = steep ? y1 : x1, last = steep ? x1 : y1;
+    uint32_t ca = color, cb = taper ? color1 : color;
+    float ra = r0, rb = r1;
+    if (end < a) {
+        float tmp = end; end = a; a = tmp;
+        tmp = last; last = b; b = tmp;
+        tmp = ra; ra = rb; rb = tmp;
+        uint32_t ct = ca; ca = cb; cb = ct;
+    }
+    float dx = end - a, dy = last - b;
+    float slope = dx > 0 ? dy / dx : 0;
+    float normal = 1.f / sqrtf(1.f + slope * slope), span = outer / normal;
+    float length2 = dx + dy * slope;  // the segment's length along "along" below
+    int start = fmaxf(steep ? top : left, ceilf(a - outer));
+    int stop = fminf((steep ? bottom : right) - 1, floorf(end + outer));
+    for (int i = start; i <= stop; i++) {
+        float centre = b + (i - a) * slope;
+        int lo = fmaxf(steep ? left : top, ceilf(centre - span));
+        int hi = fminf((steep ? right : bottom) - 1, floorf(centre + span));
+        bool near_cap = i < a + outer || i > end - outer;
+        // A tapered line's width and colour, taken once per column at the line's centre:
+        // they change slowly along it, so that is close enough and keeps the inner loop cheap.
+        float o = outer, in = inner, inv_o = 1.f / outer;
+        uint32_t c0 = ca;
+        if (taper) {
+            float t = length2 > 0 ? fminf(1.f, fmaxf(0.f, (i - a) * (1 + slope * slope) / length2)) : 0;
+            float r = ra + (rb - ra) * t;
+            o = r + 0.5f;
+            in = g_stroke_soft ? 0 : fmaxf(0, r - 0.5f);
+            inv_o = 1.f / o;
+            c0 = mixColour(ca, cb, (int)(t * 256));
+            if (!near_cap) {  // only the rows the narrower stroke covers
+                float sp = o / normal;
+                lo = fmaxf(lo, ceilf(centre - sp));
+                hi = fminf(hi, floorf(centre + sp));
+            }
+        }
+        for (int j = lo; j <= hi; j++) {
+            float offset = j - centre;
+            float distance = fabsf(offset) * normal;
+            if (near_cap) {
+                float along = (i - a) + (j - b) * slope;
+                bool first = along <= 0;
+                if (first || along >= length2) {
+                    float du = i - (first ? a : end), dv = j - (first ? b : last);
+                    float d2 = du * du + dv * dv;
+                    float ro = taper ? (first ? ra : rb) + 0.5f : o;  // each end's own cap
+                    if (d2 >= ro * ro) continue;
+                    distance = d2 <= in * in ? 0 : sqrtf(d2);
+                    if (taper) {
+                        uint32_t ce = first ? ca : cb;
+                        float k = 1 - distance / ro;
+                        float coverage = g_stroke_soft ? k * k * (3 - 2 * k) : ro - distance;
+                        if (coverage <= 0) continue;
+                        addPixel(steep ? j : i, steep ? i : j, coverage >= 1 ? ce : blend(0, ce, (int)(255 * coverage)));
+                        continue;
+                    }
+                } else if (distance >= o) {
+                    continue;
+                }
+            }
+            float coverage = o - distance;
+            if (g_stroke_soft) {  // smoothstep: full near the line, easing out to nothing at the edge
+                float k = 1 - distance * inv_o;
+                coverage = k * k * (3 - 2 * k);
+            }
+            if (coverage <= 0) continue;
+            uint32_t c = coverage >= 1 ? c0 : blend(0, c0, (int)(255 * coverage));
+            addPixel(steep ? j : i, steep ? i : j, c);
+        }
+    }
 }
 
 void gfxLineLight(float x0, float y0, float x1, float y1, int thick, uint32_t color)
 {
-    x0 *= g_s;
-    y0 *= g_s;
-    x1 *= g_s;
-    y1 *= g_s;
-    thick = PX(thick);
-    float dx = x1 - x0, dy = y1 - y0;
-    float len = fabsf(dx) > fabsf(dy) ? fabsf(dx) : fabsf(dy);
-    int steps = (int)len + 1;
-    float sx = dx / steps, sy = dy / steps;
-    int h = thick / 2;
-    // Stamps overlap along the line, so step by the thickness to keep the colour even.
-    int stride = thick > 1 ? thick - 1 : 1;
-    float x = x0, y = y0;
-    for (int i = 0; i <= steps; i += stride) {
-        int ix = (int)(x + 0.5f) - h, iy = (int)(y + 0.5f) - h;
-        for (int j = 0; j < thick; j++)
-            for (int k = 0; k < thick; k++) addPixel(ix + k, iy + j, color);
-        x += sx * stride;
-        y += sy * stride;
+    strokeLight(x0, y0, x1, y1, thick, color, 0, 0, 0, g_h, 0, g_w);
+}
+
+static const GfxLightLine *g_lines;
+static int g_line_count;
+static bool g_lines_by_column;
+
+static void lightLinesPart(int part, int parts)
+{
+    int top = 0, bottom = g_h, left = 0, right = g_w;
+    if (g_lines_by_column) left = g_w * part / parts, right = g_w * (part + 1) / parts;
+    else top = g_h * part / parts, bottom = g_h * (part + 1) / parts;
+    for (int i = 0; i < g_line_count; i++) {
+        const GfxLightLine *l = &g_lines[i];
+        strokeLight(l->x0, l->y0, l->x1, l->y1, l->width, l->color, l->width1, l->color1, top, bottom, left, right);
     }
 }
 
-void gfxDotLight(int cx, int cy, int r, uint32_t color)
+// The screen is split into bands along whichever side the lines spread across more, so a
+// wide, flat drawing (a waveform) still shares the work out evenly between the threads.
+void gfxLightLines(const GfxLightLine *lines, int count)
 {
-    int x = P(cx), y = P(cy);
-    float rr = r * g_s;
-    int ri = (int)ceilf(rr);
-    for (int j = -ri; j <= ri; j++)
-        for (int i = -ri; i <= ri; i++)
-            if (i * i + j * j <= rr * rr) addPixel(x + i, y + j, color);
+    if (count <= 0) return;
+    float x_min = 1e9f, x_max = -1e9f, y_min = 1e9f, y_max = -1e9f;
+    for (int i = 0; i < count; i++) {
+        x_min = fminf(x_min, fminf(lines[i].x0, lines[i].x1));
+        x_max = fmaxf(x_max, fmaxf(lines[i].x0, lines[i].x1));
+        y_min = fminf(y_min, fminf(lines[i].y0, lines[i].y1));
+        y_max = fmaxf(y_max, fmaxf(lines[i].y0, lines[i].y1));
+    }
+    g_lines = lines;
+    g_line_count = count;
+    g_lines_by_column = x_max - x_min > y_max - y_min;
+    runParts(lightLinesPart);
 }
 
-void gfxFade(int keep)  // keep: 0..256 of each channel stays
+void gfxGlowLines(const GfxLightLine *lines, int count)
 {
+    g_stroke_soft = true;
+    gfxLightLines(lines, count);
+    g_stroke_soft = false;
+}
+
+static struct {
+    float cx, cy, rx, ry;
+    int left, right, top, bottom;
+    uint32_t ramp[256];
+} g_glow;
+
+static void glowRows(int y0, int y1)
+{
+    float inv_rx = 1.f / g_glow.rx;
+    for (int y = y0; y < y1; y++) {
+        float dy = (y - g_glow.cy) / g_glow.ry, base = 1.f - dy * dy;
+        if (base <= 0) continue;
+        // Only the columns inside the ellipse on this row.
+        float half = sqrtf(base) * g_glow.rx;
+        int left = fmaxf(g_glow.left, ceilf(g_glow.cx - half)), right = fminf(g_glow.right, floorf(g_glow.cx + half));
+        for (int x = left; x <= right; x++) {
+            float dx = (x - g_glow.cx) * inv_rx;
+            int intensity = (int)(255.f * (base - dx * dx));
+            if (intensity > 0) addPixel(x, y, g_glow.ramp[intensity > 255 ? 255 : intensity]);
+        }
+    }
+}
+
+static void glowPart(int part, int parts)
+{
+    int rows = g_glow.bottom - g_glow.top + 1;
+    glowRows(g_glow.top + rows * part / parts, g_glow.top + rows * (part + 1) / parts);
+}
+
+void gfxGlow(float cx, float cy, float rx, float ry, uint32_t color)
+{
+    g_glow.cx = cx * g_s - 0.5f;
+    g_glow.cy = cy * g_s - 0.5f;
+    g_glow.rx = rx * g_s;
+    g_glow.ry = ry * g_s;
+    if (g_glow.rx < 1 || g_glow.ry < 1) return;
+    for (int i = 0; i < 256; i++) g_glow.ramp[i] = blend(0, color, i * i / 255);
+    g_glow.left = fmaxf(0, ceilf(g_glow.cx - g_glow.rx));
+    g_glow.right = fminf(g_w - 1, floorf(g_glow.cx + g_glow.rx));
+    g_glow.top = fmaxf(0, ceilf(g_glow.cy - g_glow.ry));
+    g_glow.bottom = fminf(g_h - 1, floorf(g_glow.cy + g_glow.ry));
+    if (g_glow.left > g_glow.right || g_glow.top > g_glow.bottom) return;
+    // Big glows are shared out between the helper threads.
+    if ((float)(g_glow.right - g_glow.left) * (g_glow.bottom - g_glow.top) >= 40000) runParts(glowPart);
+    else glowRows(g_glow.top, g_glow.bottom + 1);
+}
+
+static int g_fade_keep;
+static void fadePart(int part, int parts)
+{
+    int keep = g_fade_keep;
     size_t n = (size_t)g_w * g_h;
-    for (size_t i = 0; i < n; i++) {
+    size_t i = n * part / parts, end = n * (part + 1) / parts;
+    uint8x16_t multiplier = vdupq_n_u8((uint8_t)keep);
+    uint8x16_t alpha = vreinterpretq_u8_u32(vdupq_n_u32(0xff000000u));
+    for (; i + 4 <= end; i += 4) {
+        uint8x16_t pixels = vreinterpretq_u8_u32(vld1q_u32(g_canvas + i));
+        uint16x8_t lo = vmull_u8(vget_low_u8(pixels), vget_low_u8(multiplier));
+        uint16x8_t hi = vmull_high_u8(pixels, multiplier);
+        uint8x16_t dimmed = vcombine_u8(vshrn_n_u16(lo, 8), vshrn_n_u16(hi, 8));
+        vst1q_u32(g_canvas + i, vreinterpretq_u32_u8(vorrq_u8(dimmed, alpha)));
+    }
+    for (; i < end; i++) {
         uint32_t p = g_canvas[i];
         uint32_t rb = ((p & 0x00ff00ffu) * (uint32_t)keep >> 8) & 0x00ff00ffu;
         uint32_t g = ((p & 0x0000ff00u) * (uint32_t)keep >> 8) & 0x0000ff00u;
         g_canvas[i] = 0xff000000u | rb | g;
+    }
+}
+
+void gfxFade(int keep)
+{
+    if (keep >= 256) return;
+    g_fade_keep = keep;
+    runParts(fadePart);
+}
+
+// ---------------------------------------------------------------- text sprites
+
+// One pass of a box blur, radius r, along rows (step 1) or columns (step w).
+static void boxBlur(const uint8_t *src, uint8_t *dst, int w, int h, int r, bool rows)
+{
+    int n = rows ? h : w, len = rows ? w : h, step = rows ? 1 : w, line = rows ? w : 1;
+    int div = 2 * r + 1;
+    for (int k = 0; k < n; k++) {
+        const uint8_t *s = src + (size_t)k * line;
+        uint8_t *d = dst + (size_t)k * line;
+        int sum = 0;
+        for (int i = -r; i <= r; i++) sum += (i >= 0 && i < len) ? s[(size_t)i * step] : 0;
+        for (int i = 0; i < len; i++) {
+            d[(size_t)i * step] = (uint8_t)(sum / div);
+            int out = i - r, in = i + r + 1;
+            if (out >= 0) sum -= s[(size_t)out * step];
+            if (in < len) sum += s[(size_t)in * step];
+        }
+    }
+}
+
+// A shadow from coverage a: moved down dy, blurred twice (close to a gaussian), then thickened.
+static void spriteShadow(const uint8_t *a, uint8_t *sh, uint8_t *tmp, int w, int h, int r, int dy)
+{
+    memcpy(tmp + (size_t)dy * w, a, (size_t)w * (h - dy));
+    memset(tmp, 0, (size_t)w * dy);
+    boxBlur(tmp, sh, w, h, r, true);
+    boxBlur(sh, tmp, w, h, r, false);
+    boxBlur(tmp, sh, w, h, r, true);
+    boxBlur(sh, tmp, w, h, r, false);
+    for (size_t i = 0; i < (size_t)w * h; i++) sh[i] = tmp[i] * 2 > 255 ? 255 : tmp[i] * 2;
+}
+
+void gfxTextSpriteFree(GfxTextSprite *t)
+{
+    free(t->a);
+    free(t->sh);
+    memset(t, 0, sizeof *t);
+}
+
+bool gfxTextSpriteMake(GfxTextSprite *t, int px, int font, const char *s)
+{
+    gfxTextSpriteFree(t);
+    if (!s) return false;
+    int rpx = PX(px), r = rpx / 9 > 2 ? rpx / 9 : 2, pad = 3 * r;
+    int w = widthReal(rpx, font, s, NULL) + 2 * pad, h = rpx * 4 / 3 + 2 * pad;
+    uint8_t *a = calloc((size_t)w * h, 1), *sh = calloc((size_t)w * h, 1), *tmp = malloc((size_t)w * h);
+    if (!a || !sh || !tmp) {
+        free(a), free(sh), free(tmp);
+        return false;
+    }
+    int x = pad, base = pad + ascentReal(font, rpx);
+    while (*s) {
+        Glyph *g = glyph(font, rpx, utf8Next(&s));
+        if (!g) continue;
+        for (int j = 0; j < g->h; j++) {
+            int yy = base + g->yoff + j;
+            if (yy < 0 || yy >= h) continue;
+            for (int i = 0; i < g->w; i++) {
+                int xx = x + g->xoff + i;
+                uint8_t c = g->bitmap[(size_t)j * g->w + i];
+                if (xx >= 0 && xx < w && c > a[(size_t)yy * w + xx]) a[(size_t)yy * w + xx] = c;
+            }
+        }
+        x += g->advance;
+    }
+    spriteShadow(a, sh, tmp, w, h, r, r / 2);
+    free(tmp);
+    *t = (GfxTextSprite){w, h, pad, g_s, a, sh};
+    return true;
+}
+
+bool gfxPolySpriteMake(GfxTextSprite *t, const float *px, const float *py, int n, float bw, float bh)
+{
+    gfxTextSpriteFree(t);
+    int bwr = P(bw), bhr = P(bh), r = (bwr > bhr ? bwr : bhr) / 6 > 2 ? (bwr > bhr ? bwr : bhr) / 6 : 2, pad = 3 * r;
+    int w = bwr + 2 * pad, h = bhr + 2 * pad;
+    uint8_t *a = calloc((size_t)w * h, 1), *sh = calloc((size_t)w * h, 1), *tmp = malloc((size_t)w * h);
+    if (!a || !sh || !tmp || n < 3) {
+        free(a), free(sh), free(tmp);
+        return false;
+    }
+    // Coverage from 4 x 4 samples in each pixel, inside by the even-odd rule.
+    for (int j = 0; j < bhr; j++)
+        for (int i = 0; i < bwr; i++) {
+            int in = 0;
+            for (int sy = 0; sy < 4; sy++)
+                for (int sx = 0; sx < 4; sx++) {
+                    float x = (i + (sx + 0.5f) / 4) / g_s, y = (j + (sy + 0.5f) / 4) / g_s;
+                    bool odd = false;
+                    for (int k = 0, l = n - 1; k < n; l = k++)
+                        if ((py[k] > y) != (py[l] > y) && x < (px[l] - px[k]) * (y - py[k]) / (py[l] - py[k]) + px[k]) odd = !odd;
+                    in += odd;
+                }
+            a[(size_t)(j + pad) * w + i + pad] = (uint8_t)(in * 255 / 16);
+        }
+    spriteShadow(a, sh, tmp, w, h, r, 0);
+    free(tmp);
+    *t = (GfxTextSprite){w, h, pad, g_s, a, sh};
+    return true;
+}
+
+void gfxTextSpriteDraw(const GfxTextSprite *t, int x, int y, uint32_t color, int alpha, int shadow)
+{
+    if (!t->a || alpha <= 0) return;
+    if (alpha > 255) alpha = 255;
+    int X = P(x) - t->pad, Y = P(y) - t->pad, sa = shadow * alpha / 255;
+    for (int j = 0; j < t->h; j++) {
+        int yy = Y + j;
+        if (yy < 0 || yy >= g_h) continue;
+        uint32_t *row = g_canvas + (size_t)yy * g_w;
+        const uint8_t *ca = t->a + (size_t)j * t->w, *cs = t->sh + (size_t)j * t->w;
+        for (int i = 0; i < t->w; i++) {
+            if (!(ca[i] | cs[i])) continue;
+            int xx = X + i;
+            if (xx < 0 || xx >= g_w) continue;
+            uint32_t d = row[xx];
+            if (cs[i]) d = blend(d, 0xff000000u, cs[i] * sa / 255);
+            if (ca[i]) d = blend(d, color, ca[i] * alpha / 255);
+            row[xx] = d;
+        }
     }
 }

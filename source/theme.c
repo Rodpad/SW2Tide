@@ -84,7 +84,7 @@ int themeGet(void) { return g_cur; }
 
 void themeSet(int t)
 {
-    if (t < 0 || t >= THEME_COUNT) t = THEME_TEAL;
+    if (t < 0 || t >= THEME_COUNT) t = THEME_BLUE;  // the default (Luke, 13 Dec)
     g_cur = t;
     const ThemeDef *d = &THEMES[t];
     if (d->bg) {  // the special themes bring their own backgrounds

@@ -43,7 +43,9 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QDIR = os.path.join(ROOT, "devq")
 ODIR = os.path.join(ROOT, "devout")
-NRO = os.path.join(ROOT, "sw2tide.nro")
+TEST_TARGET = "sw2tide-account-test"
+TEST_BUILD = "build-account-test"
+NRO = os.path.join(ROOT, TEST_TARGET + ".nro")
 APP_PORT = 28300
 BEACON_PORT = 28301
 SD_DIR = "/switch/sw2tide"
@@ -159,10 +161,10 @@ def do_build(out):
     # object file goes: the source stays untouched.
     for o in ("main.o", "main.d"):
         try:
-            os.remove(os.path.join(ROOT, "build", o))
+            os.remove(os.path.join(ROOT, TEST_BUILD, o))
         except OSError:
             pass
-    r = subprocess.run(["make", "-j8"], cwd=ROOT, env=env, capture_output=True, text=True, timeout=900)
+    r = subprocess.run(["make", "-j8", f"BUILD={TEST_BUILD}", f"TARGET={TEST_TARGET}"], cwd=ROOT, env=env, capture_output=True, text=True, timeout=900)
     text = (r.stdout + r.stderr).splitlines()
     errors = [l for l in text if "error" in l.lower() or "warning" in l.lower()]
     out.append(f"build exit {r.returncode} in {time.time() - t:.0f}s")
@@ -174,7 +176,7 @@ def do_build(out):
 
 def do_push(out):
     if not os.path.exists(NRO):
-        out.append("no sw2tide.nro to send")
+        out.append(f"no {TEST_TARGET}.nro to send")
         return False
     data = open(NRO, "rb").read()
     old = ping()
@@ -202,7 +204,7 @@ def do_push(out):
     ok = sw2xfer(["mkdir", SD_DIR], out) or True
     ok = sw2xfer(["upload", NRO, SD_DIR, "--overwrite-existing"], out)
     if ok:
-        out.append("ON SD CARD. Launch SW2Tide from hbmenu once; later builds reload by themselves.")
+        out.append(f"On SD card. Launch {TEST_TARGET}.nro from hbmenu once for hot reloads.")
     return ok
 
 

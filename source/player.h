@@ -21,6 +21,7 @@ typedef struct {
     bool from_queue;    // the track playing came from the user's queue ("Next in queue")
     int queue_count;    // tracks waiting in the user's queue
     char context[128];  // what the list being played is called ("Playing from")
+    bool ended;         // the queue ran out on its own (not stopped by the user)
 } PlayerStatus;
 
 enum { REPEAT_OFF, REPEAT_ALL, REPEAT_ONE };
@@ -48,16 +49,27 @@ int playerQueueItems(int section, int offset, Item *out, int max);
 void playerQueueJump(int section, int index);  // plays it (user queue: drops those before it)
 void playerQueueRemove(int section, int index);
 void playerQueueMove(int section, int index, int dir);  // -1 up, 1 down
-void playerQueueClear(void);                            // empties the user's queue
+void playerQueueClear(void);  // empties the user's queue and the rest of the list; the track playing goes on
+// The queue, the track playing and its place, kept between runs. playerRestore shows the
+// track paused there (it opens when Play is pressed); false if there was nothing to restore.
+void playerSave(const char *path);
+bool playerRestore(const char *path);
 // Shuffle keeps the current track playing and shuffles the rest around it.
 void playerSetShuffle(bool on);
 void playerSetRepeat(int mode);
+// Gapless: the next track is opened before this one ends, so nothing is lost between them.
+void playerSetGapless(bool on);
+// Crossfade: seconds the end of a track overlaps the next (0 = off); not between consecutive
+// tracks of one album, which play gapless.
+void playerSetCrossfade(int seconds);
 // Volume levelling from TIDAL's ReplayGain: NORM_OFF, NORM_TRACK or NORM_ALBUM.
 void playerSetNormalise(int mode);
 void playerToggle(void);
 void playerNext(void);
 void playerPrev(void);
 void playerStop(void);
+void playerResetAccount(void);
+bool playerQueueNext(int section, int index, const char *id);
 void playerSeek(double seconds);
 void playerSetQuality(const char *quality);  // LOSSLESS (default), HIGH, HI_RES_LOSSLESS
 void playerStatus(PlayerStatus *out);

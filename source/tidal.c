@@ -33,7 +33,7 @@ static const char PKCE_CLIENT_SECRET[] = "xeuPmY7nbpZ9IIbLAcQ93shka1VNheUAqN6Ics
 #define PKCE_REDIRECT "https://tidal.com/android/login/auth"
 static char g_verifier[64], g_unique[24];
 
-static struct {
+typedef struct {
     int client;
     char access[2048];
     char refresh[2048];
@@ -41,7 +41,8 @@ static struct {
     long long user_id;
     char country[8];
     char user_name[96];
-} S;
+} Session;
+static Session S;
 
 static Mutex g_lock;
 
@@ -96,7 +97,12 @@ static void saveSession(void)
                           "expires_at", (json_int_t)S.expires_at, "user_id", (json_int_t)S.user_id,
                           "country", S.country, "user_name", S.user_name, "client", S.client);
     if (o) {
-        if (json_dump_file(o, SESSION_FILE, JSON_INDENT(1)) != 0) LOG("tidal: could not save the session");
+        char path[192];
+        snprintf(path, sizeof path, APP_DIR "/session-%lld.json", S.user_id);
+        // Keep the active session readable by earlier builds as well.
+        json_object_set_new(o, "active_user", json_integer(S.user_id));
+        if (json_dump_file(o, path, JSON_COMPACT) || json_dump_file(o, SESSION_FILE, JSON_COMPACT))
+            LOG("tidal: could not save the session");
         json_decref(o);
     }
 }
@@ -225,10 +231,29 @@ static json_t *api(const char *path, char *err, size_t err_size)
 
 // ---------------------------------------------------------------- session
 
+static Mutex g_mix_lock;  // guards the mix artwork table (below)
+
 bool tidalInit(void)
 {
     mutexInit(&g_lock);
+    mutexInit(&g_mix_lock);
     json_t *o = json_load_file(SESSION_FILE, 0, NULL);
+    long long active = jint(o, "active_user");
+    if (active > 0) {
+        char path[192];
+        snprintf(path, sizeof path, APP_DIR "/session-%lld.json", active);
+        json_t *profile = json_load_file(path, 0, NULL);
+        if (profile && jint(profile, "user_id") == active && *jstr(profile, "refresh")) {
+            json_decref(o);
+            o = profile;
+        } else {
+            json_decref(profile);
+            if (jint(o, "user_id") != active) {
+                json_decref(o);
+                return false;
+            }
+        }
+    }
     if (!o) return false;
     snprintf(S.access, sizeof S.access, "%s", jstr(o, "access"));
     snprintf(S.refresh, sizeof S.refresh, "%s", jstr(o, "refresh"));
@@ -238,6 +263,7 @@ bool tidalInit(void)
     snprintf(S.user_name, sizeof S.user_name, "%s", jstr(o, "user_name"));
     S.client = jint(o, "pkce") ? CLIENT_PKCE : (int)jint(o, "client");
     json_decref(o);
+    if (!active && S.user_id && S.refresh[0]) saveSession();
     LOG("tidal: saved session for user %lld (%s)", S.user_id, S.country);
     return S.refresh[0] && S.user_id;
 }
@@ -354,6 +380,7 @@ bool tidalPkceFinish(const char *redirect_url, char *err, int err_size)
 }
 
 bool tidalSignedIn(void) { return S.refresh[0] && S.user_id; }
+long long tidalUserId(void) { return S.user_id; }
 const char *tidalUserName(void) { return S.user_name; }
 
 // A picture value: a full URL, or an image id like a cover's.
@@ -413,8 +440,11 @@ bool tidalLoadProfile(char *name, int name_size, char *pic, int pic_size)
 
 void tidalSignOut(void)
 {
-    memset(&S, 0, sizeof S);
+    char path[192];
+    snprintf(path, sizeof path, APP_DIR "/session-%lld.json", S.user_id);
+    remove(path);
     remove(SESSION_FILE);
+    memset(&S, 0, sizeof S);
 }
 
 bool tidalLoginStart(TidalLogin *out)
@@ -457,19 +487,21 @@ int tidalLoginPoll(TidalLogin *login)
     bool sent = authPost(CLIENT_DEVICE_LOSSLESS, "/token", tail, &r);
     int result = 0;
     json_t *o = sent ? json_loads(r.data, 0, NULL) : NULL;
-    if (sent && r.status == 200 && o && takeToken(o)) {
-        S.client = CLIENT_DEVICE_LOSSLESS;
+    if (sent && r.status == 200 && o) {
         mutexLock(&g_lock);
-        bool info = loadSessionInfo();
-        mutexUnlock(&g_lock);
+        Session previous = S;
+        S = (Session){.client = CLIENT_DEVICE_LOSSLESS};
+        bool info = takeToken(o) && S.refresh[0] && loadSessionInfo() && S.user_id > 0;
         if (info) {
             saveSession();
             LOG("tidal: signed in as user %lld (%s)", S.user_id, S.country);
             result = 1;
         } else {
+            S = previous;
             snprintf(login->error, sizeof login->error, "Signed in, but the account details didn't load");
             result = -1;
         }
+        mutexUnlock(&g_lock);
     } else if (o) {
         const char *e = jstr(o, "error");
         if (strcmp(e, "authorization_pending") == 0 || strcmp(e, "slow_down") == 0) {
@@ -499,6 +531,14 @@ static void artistNames(json_t *o, char *out, size_t size)
         strncat(out, jstr(json_array_get(arr, i), "name"), size - strlen(out) - 1);
     }
     if (!out[0]) snprintf(out, size, "%s", jstr(json_object_get(o, "artist"), "name"));
+}
+
+static void artistId(json_t *o, char *out, size_t size)
+{
+    long long id = jint(json_array_get(json_object_get(o, "artists"), 0), "id");
+    if (!id) id = jint(json_object_get(o, "artist"), "id");
+    if (id) snprintf(out, size, "%lld", id);
+    else out[0] = 0;
 }
 
 // "2023-05-01T12:34:56.000+0000" -> 20230501123456 (0 if absent)
@@ -536,6 +576,7 @@ static void readTrack(json_t *e, json_t *t, ItemList *out)
     if (*version) snprintf(it->title, sizeof it->title, "%s (%s)", jstr(t, "title"), version);
     else snprintf(it->title, sizeof it->title, "%s", jstr(t, "title"));
     artistNames(t, it->artist, sizeof it->artist);
+    artistId(t, it->artist_id, sizeof it->artist_id);
     json_t *album = json_object_get(t, "album");
     snprintf(it->album, sizeof it->album, "%s", jstr(album, "title"));
     if (jint(album, "id")) snprintf(it->album_id, sizeof it->album_id, "%lld", jint(album, "id"));
@@ -564,6 +605,7 @@ static void readAlbum(json_t *e, json_t *a, ItemList *out)
     snprintf(it->album, sizeof it->album, "%s", it->title);
     snprintf(it->album_id, sizeof it->album_id, "%s", it->id);
     artistNames(a, it->artist, sizeof it->artist);
+    artistId(a, it->artist_id, sizeof it->artist_id);
     const char *date = jstr(a, "releaseDate");
     snprintf(it->subtitle, sizeof it->subtitle, "%s%s%.4s  ·  %lld tracks", it->artist, *date ? "  ·  " : "", date,
              jint(a, "numberOfTracks"));
@@ -777,6 +819,8 @@ static void readArtist(json_t *e, json_t *a, ItemList *out)
     snprintf(it->title, sizeof it->title, "%s", jstr(a, "name"));
     snprintf(it->artist, sizeof it->artist, "%s", it->title);
     snprintf(it->cover, sizeof it->cover, "%s", jstr(a, "picture"));
+    // No photo: TIDAL names one of their album covers to show instead.
+    if (!it->cover[0]) snprintf(it->cover, sizeof it->cover, "%s", jstr(a, "selectedAlbumCoverFallback"));
     snprintf(it->subtitle, sizeof it->subtitle, "Artist");
 }
 
@@ -801,33 +845,286 @@ static int appendList(const char *path, Reader read, int max, ItemList *out, lon
     return n;
 }
 
+// An artist's album, with what kind of release it is kept in disc (0 album, 1 EP, 2 single) for a moment.
+static void readAlbumTyped(json_t *e, json_t *a, ItemList *out)
+{
+    int before = out->count;
+    readAlbum(e, a, out);
+    if (out->count == before) return;
+    const char *type = jstr(a, "type");
+    out->items[out->count - 1].disc = !strcmp(type, "EP") ? 1 : !strcmp(type, "SINGLE") ? 2 : 0;
+}
+
+static void artistHeader(ItemList *out, const char *title, const char *id)
+{
+    Item *it = addItem(out);
+    if (!it) return;
+    it->kind = ITEM_HEADER;
+    it->order = out->count - 1;
+    snprintf(it->title, sizeof it->title, "%s", title);
+    snprintf(it->id, sizeof it->id, "%s", id);
+}
+
+static void pageRowsWanted(const char *path, const char *want, ItemList *out);
+
 bool tidalArtist(const char *artist_id, ItemList *out)
 {
     memset(out, 0, sizeof *out);
     char p[160];
+    ItemList top = {0}, rel = {0};
     long long total = 0;
     snprintf(p, sizeof p, "artists/%s/toptracks?limit=10", artist_id);
-    appendList(p, readTrack, 10, out, &total);
-    if (total > 10) {
-        Item *it = addItem(out);
-        if (it) {
-            it->kind = ITEM_MENU;
-            it->order = out->count - 1;
-            it->available = true;
-            snprintf(it->id, sizeof it->id, "%s", artist_id);
-            snprintf(it->title, sizeof it->title, "More top tracks");
-            snprintf(it->subtitle, sizeof it->subtitle, "%lld in all", total);
+    appendList(p, readTrack, 10, &top, &total);
+    snprintf(p, sizeof p, "artists/%s/albums?limit=100", artist_id);
+    appendList(p, readAlbumTyped, 100, &rel, NULL);
+    snprintf(p, sizeof p, "artists/%s/albums?filter=EPSANDSINGLES&limit=100", artist_id);
+    appendList(p, readAlbumTyped, 100, &rel, NULL);
+    // The artist's picture (or the album cover TIDAL shows instead), for the page's header.
+    char pic[64] = "", err[256];
+    snprintf(p, sizeof p, "artists/%s", artist_id);
+    json_t *ao = api(p, err, sizeof err);
+    snprintf(pic, sizeof pic, "%s", jstr(ao, "picture"));
+    if (!pic[0]) snprintf(pic, sizeof pic, "%s", jstr(ao, "selectedAlbumCoverFallback"));
+    json_decref(ao);
+    if (!top.count && !rel.count) snprintf(out->error, sizeof out->error, "%s", top.error[0] ? top.error : rel.error);
+    // Top tracks whose album came without its cover: the artist's own copy of that album, else ask.
+    for (int i = 0; i < top.count; i++) {
+        Item *t = &top.items[i];
+        for (int k = 0; !t->cover[0] && k < rel.count; k++)
+            if (rel.items[k].cover[0] && (!strcmp(rel.items[k].id, t->album_id) || !strcasecmp(rel.items[k].title, t->album)))
+                snprintf(t->cover, sizeof t->cover, "%s", rel.items[k].cover);
+        if (!t->cover[0] && t->album_id[0]) {
+            char err[256];
+            snprintf(p, sizeof p, "albums/%s", t->album_id);
+            json_t *a = api(p, err, sizeof err);
+            snprintf(t->cover, sizeof t->cover, "%s", jstr(a, "cover"));
+            json_decref(a);
+        }
+        if (!t->cover[0]) LOG("tidal: top track %s (album %s) has no cover", t->id, t->album_id);
+    }
+    // Rows: Top tracks (then "More top tracks"), Albums & EPs, Singles.
+    if (top.count) {
+        artistHeader(out, "Top tracks", "top");
+        for (int i = 0; i < top.count; i++) {
+            Item *it = addItem(out);
+            if (it) *it = top.items[i], it->order = out->count - 1;
+        }
+        if (total > top.count) {
+            Item *it = addItem(out);
+            if (it) {
+                it->kind = ITEM_MENU;
+                it->order = out->count - 1;
+                it->available = true;
+                snprintf(it->id, sizeof it->id, "%s", artist_id);
+                snprintf(it->title, sizeof it->title, "More top tracks");
+                snprintf(it->subtitle, sizeof it->subtitle, "%lld in all", total);
+            }
         }
     }
-    snprintf(p, sizeof p, "artists/%s/albums?limit=100", artist_id);
-    appendList(p, readAlbum, 100, out, NULL);
-    snprintf(p, sizeof p, "artists/%s/albums?filter=EPSANDSINGLES&limit=100", artist_id);
-    appendList(p, readAlbum, 100, out, NULL);
+    for (int pass = 0; pass < 2; pass++) {
+        bool any = false;
+        for (int i = 0; i < rel.count; i++) {
+            Item r = rel.items[i];
+            if ((r.disc == 2) != (pass == 1)) continue;
+            // TIDAL lists each version (explicit, clean, Dolby Atmos...): show a title once per year.
+            bool dup = false;
+            for (int k = 0; k < i && !dup; k++)
+                dup = (rel.items[k].disc == 2) == (pass == 1) && rel.items[k].released / 10000 == r.released / 10000 &&
+                      strcasecmp(rel.items[k].title, r.title) == 0;
+            if (dup) continue;
+            if (!any) artistHeader(out, pass ? "Singles" : "Albums & EPs", pass ? "singles" : "albums"), any = true;
+            int year = r.released / 10000;
+            if (year) snprintf(r.subtitle, sizeof r.subtitle, "%d%s", year, r.disc == 1 ? "  ·  EP" : "");
+            else snprintf(r.subtitle, sizeof r.subtitle, "%s", r.disc == 1 ? "EP" : r.disc == 2 ? "Single" : "Album");
+            r.disc = 0;
+            Item *it = addItem(out);
+            if (it) *it = r, it->order = out->count - 1;
+        }
+    }
+    itemListFree(&top);
+    itemListFree(&rel);
+    snprintf(p, sizeof p, "pages/artist?artistId=%s&deviceType=PHONE&locale=en_GB", artist_id);
+    pageRowsWanted(p, "Appears On|Related Artists", out);
+    for (int i = 0; i < out->count; i++)  // the TIDAL app's name for the row
+        if (out->items[i].kind == ITEM_HEADER && strcasecmp(out->items[i].title, "Related Artists") == 0)
+            snprintf(out->items[i].title, sizeof out->items[i].title, "Fans also like");
+    if (out->count && out->items[0].kind == ITEM_HEADER) snprintf(out->items[0].cover, sizeof out->items[0].cover, "%s", pic);
     out->total = out->count;
-    int bare = 0;
-    for (int i = 0; i < out->count; i++) bare += out->items[i].kind != ITEM_MENU && !out->items[i].cover[0];
-    if (bare) LOG("tidal: artist %s: %d of %d items have no cover", artist_id, bare, out->count);
     return out->count > 0;
+}
+
+bool tidalLyrics(const char *track_id, char **plain, char **synced, char *err, size_t err_size)
+{
+    char p[96];
+    *plain = *synced = NULL;
+    snprintf(p, sizeof p, "tracks/%s/lyrics", track_id);
+    json_t *o = api(p, err, err_size);
+    if (!o) return false;
+    const char *l = jstr(o, "lyrics"), *sub = jstr(o, "subtitles");
+    if (*l) *plain = strdup(l);
+    if (*sub) *synced = strdup(sub);
+    LOG("tidal: lyrics %s: %zu chars, synced %zu chars (%s)", track_id, strlen(l), strlen(sub), jstr(o, "lyricsProvider"));
+    json_decref(o);
+    return true;
+}
+
+// Appends to a growing string; false when out of memory.
+static bool textAdd(char **buf, size_t *len, size_t *cap, const char *s, size_t n)
+{
+    if (*len + n + 1 > *cap) {
+        size_t c = (*len + n + 1) * 2 + 256;
+        char *m = realloc(*buf, c);
+        if (!m) return false;
+        *buf = m;
+        *cap = c;
+    }
+    memcpy(*buf + *len, s, n);
+    *len += n;
+    (*buf)[*len] = 0;
+    return true;
+}
+
+char *tidalArtistBio(const char *artist_id, char *err, int err_size)
+{
+    char p[128];
+    snprintf(p, sizeof p, "artists/%s/bio", artist_id);
+    json_t *o = api(p, err, (size_t)err_size);
+    if (!o) return NULL;
+    const char *t = jstr(o, "text");
+    if (!*t) t = jstr(o, "summary");
+    char *out = NULL;
+    size_t len = 0, cap = 0;
+    // TIDAL's markup: [wimpLink ...]name[/wimpLink] links and <br/> line breaks. Keep the words.
+    for (const char *c = t; *c;) {
+        if (*c == '[') {
+            const char *e = strchr(c, ']');
+            if (e) {
+                c = e + 1;
+                continue;
+            }
+        }
+        if (*c == '<') {
+            const char *e = strchr(c, '>');
+            if (e) {
+                if (!strncasecmp(c, "<br", 3) || !strncasecmp(c, "<p", 2)) textAdd(&out, &len, &cap, "\n", 1);
+                c = e + 1;
+                continue;
+            }
+        }
+        if (!strncmp(c, "&amp;", 5)) textAdd(&out, &len, &cap, "&", 1), c += 5;
+        else if (!strncmp(c, "&quot;", 6)) textAdd(&out, &len, &cap, "\"", 1), c += 6;
+        else if (!strncmp(c, "&#39;", 5)) textAdd(&out, &len, &cap, "'", 1), c += 5;
+        else textAdd(&out, &len, &cap, c, 1), c++;
+    }
+    if (out && *jstr(o, "source")) {
+        textAdd(&out, &len, &cap, "\n\n", 2);
+        char src[96];
+        snprintf(src, sizeof src, "Source: %s", jstr(o, "source"));
+        textAdd(&out, &len, &cap, src, strlen(src));
+    }
+    json_decref(o);
+    if (!out) snprintf(err, (size_t)err_size, "There's no bio for this artist.");
+    return out;
+}
+
+// One credit type's names, joined with commas.
+static void creditNames(json_t *credit, char *out, size_t size)
+{
+    out[0] = 0;
+    json_t *cs = json_object_get(credit, "contributors");
+    for (size_t i = 0; i < json_array_size(cs); i++) {
+        const char *n = jstr(json_array_get(cs, i), "name");
+        if (!*n) continue;
+        size_t l = strlen(out);
+        snprintf(out + l, size - l, "%s%s", l ? ", " : "", n);
+    }
+}
+
+char *tidalAlbumCredits(const char *album_id, char *err, int err_size)
+{
+    char p[160];
+    snprintf(p, sizeof p, "albums/%s/items/credits?replace=true&includeContributors=true&limit=100", album_id);
+    json_t *o = api(p, err, (size_t)err_size);
+    if (!o) return NULL;
+    char *out = NULL;
+    size_t len = 0, cap = 0;
+    // The whole album first: each role once, with everyone who did it on any track.
+    enum { ROLES = 48 };
+    struct { char type[64]; char names[600]; } *roles = calloc(ROLES, sizeof *roles);
+    int nroles = 0;
+    json_t *items = json_object_get(o, "items");
+    for (size_t i = 0; roles && i < json_array_size(items); i++) {
+        json_t *cr = json_object_get(json_array_get(items, i), "credits");
+        for (size_t k = 0; k < json_array_size(cr); k++) {
+            json_t *c = json_array_get(cr, k);
+            const char *type = jstr(c, "type");
+            if (!*type) continue;
+            int r = 0;
+            while (r < nroles && strcmp(roles[r].type, type)) r++;
+            if (r == nroles) {
+                if (nroles == ROLES) continue;
+                snprintf(roles[nroles++].type, sizeof roles[0].type, "%s", type);
+            }
+            json_t *cs = json_object_get(c, "contributors");
+            for (size_t m = 0; m < json_array_size(cs); m++) {
+                const char *n = jstr(json_array_get(cs, m), "name");
+                char *nm = roles[r].names;
+                if (!*n) continue;
+                // Already listed? (whole names only)
+                bool dup = false;
+                for (char *f = strstr(nm, n); f && !dup; f = strstr(f + 1, n)) {
+                    char after = f[strlen(n)];
+                    dup = (f == nm || (f - nm >= 2 && f[-2] == ',')) && (after == 0 || after == ',');
+                }
+                size_t l = strlen(nm);
+                if (!dup) snprintf(nm + l, sizeof roles[0].names - l, "%s%s", l ? ", " : "", n);
+            }
+        }
+    }
+    char line[900];
+    if (nroles) textAdd(&out, &len, &cap, "\x01" "Album\n", 7);
+    for (int r = 0; r < nroles; r++) {
+        int n = snprintf(line, sizeof line, "%s\t%s\n", roles[r].type, roles[r].names);
+        textAdd(&out, &len, &cap, line, (size_t)(n < (int)sizeof line ? n : (int)sizeof line - 1));
+    }
+    free(roles);
+    // Then track by track.
+    for (size_t i = 0; i < json_array_size(items); i++) {
+        json_t *e = json_array_get(items, i), *t = json_object_get(e, "item");
+        json_t *cr = json_object_get(e, "credits");
+        if (!json_array_size(cr)) continue;
+        int n = snprintf(line, sizeof line, "\n\x01%lld. %s\n", jint(t, "trackNumber"), jstr(t, "title"));
+        textAdd(&out, &len, &cap, line, (size_t)(n < (int)sizeof line ? n : (int)sizeof line - 1));
+        for (size_t k = 0; k < json_array_size(cr); k++) {
+            json_t *c = json_array_get(cr, k);
+            char names[700];
+            creditNames(c, names, sizeof names);
+            n = snprintf(line, sizeof line, "%s\t%s\n", jstr(c, "type"), names);
+            textAdd(&out, &len, &cap, line, (size_t)(n < (int)sizeof line ? n : (int)sizeof line - 1));
+        }
+    }
+    json_decref(o);
+    if (!out) snprintf(err, (size_t)err_size, "TIDAL has no credits for this album.");
+    return out;
+}
+
+bool tidalTrackRadio(const char *track_id, ItemList *out)
+{
+    char p[160];
+    snprintf(p, sizeof p, "tracks/%s/radio", track_id);
+    if (listAll(p, NULL, readTrack, 100, 100, out) && out->count) return true;
+    // Newer accounts: the track's own mix ("TRACK_MIX") is its radio.
+    char err[256] = "";
+    snprintf(p, sizeof p, "tracks/%s", track_id);
+    json_t *t = api(p, err, sizeof err);
+    char mix[64];
+    snprintf(mix, sizeof mix, "%s", jstr(json_object_get(t, "mixes"), "TRACK_MIX"));
+    json_decref(t);
+    LOG("tidal: track radio %s: v1 radio %s, mix '%s'", track_id, out->error, mix);
+    if (!mix[0]) return false;
+    itemListFree(out);
+    memset(out, 0, sizeof *out);
+    return tidalMixTracks(mix, out);
 }
 
 bool tidalArtistTopTracks(const char *artist_id, ItemList *out)
@@ -837,10 +1134,16 @@ bool tidalArtistTopTracks(const char *artist_id, ItemList *out)
     return listAll(p, NULL, readTrack, 300, 50, out);
 }
 
-bool tidalSearch(const char *query, ItemList *out)
+bool tidalSearch(const char *query, int types, ItemList *out)
 {
     memset(out, 0, sizeof *out);
-    char p[600] = "search?types=ARTISTS,ALBUMS,TRACKS,PLAYLISTS&limit=30&query=";
+    if (!(types & SEARCH_ALL)) types = SEARCH_ALL;
+    static const char *const NAMES[] = {"ARTISTS", "ALBUMS", "TRACKS", "PLAYLISTS"};
+    char p[600] = "search?types=";
+    int kinds = 0;
+    for (int g = 0; g < 4; g++)
+        if (types & (1 << g)) snprintf(p + strlen(p), sizeof p - strlen(p), "%s%s", kinds++ ? "," : "", NAMES[g]);
+    strcat(p, kinds == 1 ? "&limit=50&query=" : "&limit=30&query=");
     netUrlEncode(p, sizeof p, query);
     json_t *o = api(p, out->error, sizeof out->error);
     if (!o) return false;
@@ -848,8 +1151,10 @@ bool tidalSearch(const char *query, ItemList *out)
     static const struct { const char *key; Reader read; int max; } groups[] = {
         {"artists", readArtist, 4}, {"albums", readAlbum, 8}, {"tracks", readTrack, 30}, {"playlists", readPlaylist, 6}};
     for (int g = 0; g < 4; g++) {
+        if (!(types & (1 << g))) continue;
         json_t *items = json_object_get(json_object_get(o, groups[g].key), "items");
-        for (size_t i = 0; i < json_array_size(items) && (int)i < groups[g].max; i++) {
+        int max = kinds == 1 ? 50 : groups[g].max;  // one kind alone: as many as came
+        for (size_t i = 0; i < json_array_size(items) && (int)i < max; i++) {
             json_t *e = json_array_get(items, i);
             groups[g].read(e, e, out);
         }
@@ -859,6 +1164,7 @@ bool tidalSearch(const char *query, ItemList *out)
     return true;
 }
 
+static void readMix(json_t *e, json_t *m, ItemList *out);
 static void readRecentItem(json_t *e, ItemList *out)
 {
     json_t *o = json_object_get(e, "data");
@@ -866,7 +1172,8 @@ static void readRecentItem(json_t *e, ItemList *out)
     if (!json_is_object(o)) o = e;
     const char *type = jstr(e, "type");
     if (!*type) type = jstr(o, "type");
-    if (*jstr(o, "uuid") && !strcasestr(type, "MIX")) readPlaylist(e, o, out);
+    if (strcasestr(type, "MIX")) readMix(e, o, out);  // for the Last played sort of My Mixes & Radio
+    else if (*jstr(o, "uuid")) readPlaylist(e, o, out);
     else if (strcasestr(type, "TRACK") || json_object_get(o, "trackNumber")) readTrack(e, o, out);
     else if (strcasestr(type, "ALBUM") || json_object_get(o, "numberOfTracks")) readAlbum(e, o, out);
 }
@@ -919,6 +1226,443 @@ static void findRecent(json_t *j, ItemList *out, int depth)
     }
 }
 
+
+
+// ---------------------------------------------------------------- mixes, artists, home
+
+// Mix artwork comes as full image URLs (with a token), too long for Item.cover, so a mix's
+// cover is "mx-<id>" and tidalCoverUrl looks the URLs up here.
+#define MIX_IMAGES 192
+static struct {
+    char id[48];
+    char url[3][640];  // small, medium, large
+} g_mix_img[MIX_IMAGES];
+static int g_mix_img_next;
+
+static void mixImageSet(const char *id, const char *small, const char *medium, const char *large)
+{
+    mutexLock(&g_mix_lock);
+    int slot = -1;
+    for (int i = 0; i < MIX_IMAGES && slot < 0; i++)
+        if (strcmp(g_mix_img[i].id, id) == 0) slot = i;
+    if (slot < 0) slot = g_mix_img_next++ % MIX_IMAGES;
+    snprintf(g_mix_img[slot].id, sizeof g_mix_img[slot].id, "%s", id);
+    const char *u[3] = {small, medium, large};
+    for (int k = 0; k < 3; k++) snprintf(g_mix_img[slot].url[k], sizeof g_mix_img[slot].url[k], "%s", u[k] ? u[k] : "");
+    mutexUnlock(&g_mix_lock);
+}
+
+static bool mixImageUrl(const char *id, int size, char *out, int out_size)
+{
+    bool ok = false;
+    mutexLock(&g_mix_lock);
+    for (int i = 0; i < MIX_IMAGES && !ok; i++) {
+        if (strcmp(g_mix_img[i].id, id) != 0) continue;
+        int want = size <= 320 ? 0 : size <= 640 ? 1 : 2;
+        // The size asked for, else the nearest one there is.
+        static const int order[3][3] = {{0, 1, 2}, {1, 2, 0}, {2, 1, 0}};
+        for (int k = 0; k < 3 && !ok; k++) {
+            const char *u = g_mix_img[i].url[order[want][k]];
+            if (*u) snprintf(out, out_size, "%s", u), ok = true;
+        }
+    }
+    mutexUnlock(&g_mix_lock);
+    return ok;
+}
+
+static const char *textInfo(json_t *o, const char *info, const char *plain)
+{
+    const char *t = jstr(json_object_get(o, info), "text");
+    return *t ? t : jstr(o, plain);
+}
+
+// A mix, from either API: v1 pages ("title", "subTitle", "images": {SMALL: {url}}) or the
+// v2 feed ("titleTextInfo", "mixImages": [{size, url}]).
+static void readMix(json_t *e, json_t *m, ItemList *out)
+{
+    (void)e;
+    if (!json_is_object(m) || !*jstr(m, "id")) return;
+    Item *it = addItem(out);
+    if (!it) return;
+    it->kind = ITEM_MIX;
+    it->order = out->count - 1;
+    it->available = true;
+    snprintf(it->id, sizeof it->id, "%s", jstr(m, "id"));
+    snprintf(it->title, sizeof it->title, "%s", textInfo(m, "titleTextInfo", "title"));
+    snprintf(it->subtitle, sizeof it->subtitle, "%s", textInfo(m, "subtitleTextInfo", "subTitle"));
+    if (!it->subtitle[0]) snprintf(it->subtitle, sizeof it->subtitle, "%s", textInfo(m, "subTitleTextInfo", "subTitle"));
+    if (!it->title[0]) snprintf(it->title, sizeof it->title, "%s", *it->subtitle ? it->subtitle : "Mix");
+    const char *url[3] = {"", "", ""};
+    json_t *imgs = json_object_get(m, "images");
+    if (json_is_object(imgs)) {
+        url[0] = jstr(json_object_get(imgs, "SMALL"), "url");
+        url[1] = jstr(json_object_get(imgs, "MEDIUM"), "url");
+        url[2] = jstr(json_object_get(imgs, "LARGE"), "url");
+    }
+    json_t *mi = json_object_get(m, "mixImages");
+    for (size_t i = 0; i < json_array_size(mi); i++) {
+        json_t *x = json_array_get(mi, i);
+        const char *sz = jstr(x, "size");
+        int k = strcmp(sz, "SMALL") == 0 ? 0 : strcmp(sz, "MEDIUM") == 0 ? 1 : strcmp(sz, "LARGE") == 0 ? 2 : -1;
+        if (k >= 0) url[k] = jstr(x, "url");
+    }
+    if (*url[0] || *url[1] || *url[2]) {
+        snprintf(it->cover, sizeof it->cover, "mx-%.58s", it->id);
+        mixImageSet(it->cover, url[0], url[1], url[2]);
+    }
+}
+
+// Finds v1 page modules (rows -> modules -> pagedList.items) and reads their items.
+static void readPageModules(json_t *page, const char *module_type, Reader read, ItemList *out)
+{
+    json_t *rows = json_object_get(page, "rows");
+    for (size_t r = 0; r < json_array_size(rows); r++) {
+        json_t *mods = json_object_get(json_array_get(rows, r), "modules");
+        for (size_t m = 0; m < json_array_size(mods); m++) {
+            json_t *mod = json_array_get(mods, m);
+            if (module_type && strcmp(jstr(mod, "type"), module_type) != 0) continue;
+            json_t *items = json_object_get(json_object_get(mod, "pagedList"), "items");
+            for (size_t i = 0; i < json_array_size(items); i++) {
+                json_t *e = json_array_get(items, i);
+                json_t *inner = json_object_get(e, "item");
+                read(e, inner ? inner : e, out);
+            }
+        }
+    }
+}
+
+static void readArtistFav(json_t *e, json_t *a, ItemList *out)
+{
+    readArtist(e, a, out);
+    if (out->count && out->items[out->count - 1].kind == ITEM_ARTIST)
+        out->items[out->count - 1].added = dateNum(jstr(e, "created"));
+}
+
+bool tidalFavoriteArtists(ItemList *out)
+{
+    char p[128];
+    snprintf(p, sizeof p, "users/%lld/favorites/artists?order=DATE&orderDirection=DESC", S.user_id);
+    return listAll(p, "item", readArtistFav, 2000, 100, out);
+}
+
+static bool hasId(const ItemList *l, const char *id)
+{
+    for (int i = 0; i < l->count; i++)
+        if (strcmp(l->items[i].id, id) == 0) return true;
+    return false;
+}
+
+#define HOME_FEED "https://api.tidal.com/v2/home/feed/static?limit=20&deviceType=PHONE&platform=ANDROID&locale=en_GB&timeOffset=%2B00:00"
+
+bool tidalMyMixes(ItemList *out)
+{
+    memset(out, 0, sizeof *out);
+    json_t *o = api("pages/my_collection_my_mixes?deviceType=PHONE&locale=en_GB", out->error, sizeof out->error);
+    if (o) readPageModules(o, "MIX_LIST", readMix, out);
+    json_decref(o);
+    // Then the radio stations and mixes the home feed suggests, ones not already here.
+    char err[256] = "";
+    json_t *feed = api(HOME_FEED, err, sizeof err);
+    json_t *mods = json_object_get(feed, "items");
+    for (size_t m = 0; m < json_array_size(mods); m++) {
+        json_t *items = json_object_get(json_array_get(mods, m), "items");
+        for (size_t i = 0; i < json_array_size(items); i++) {
+            json_t *e = json_array_get(items, i);
+            json_t *d = json_object_get(e, "data");
+            if (strcmp(jstr(e, "type"), "MIX") != 0 || hasId(out, jstr(d, "id"))) continue;
+            readMix(e, d, out);
+        }
+    }
+    json_decref(feed);
+    out->total = out->count;
+    if (out->count) out->error[0] = 0;
+    LOG("tidal: my mixes: %d (first '%.40s' / '%.40s')", out->count, out->count ? out->items[0].title : "",
+        out->count ? out->items[0].subtitle : "");
+    return out->count > 0;
+}
+
+bool tidalMixTracks(const char *mix_id, ItemList *out)
+{
+    char p[160];
+    snprintf(p, sizeof p, "mixes/%s/items", mix_id);
+    if (listAll(p, "item", readTrack, 500, 100, out) && out->count) return true;
+    itemListFree(out);
+    memset(out, 0, sizeof *out);
+    snprintf(p, sizeof p, "pages/mix?mixId=%s&deviceType=PHONE&locale=en_GB", mix_id);
+    json_t *o = api(p, out->error, sizeof out->error);
+    if (o) readPageModules(o, "TRACK_LIST", readTrack, out);
+    json_decref(o);
+    out->total = out->count;
+    return out->count > 0;
+}
+
+// Reads one home-feed entry by its type.
+static void readFeedEntry(json_t *e, ItemList *out)
+{
+    const char *type = jstr(e, "type");
+    json_t *d = json_object_get(e, "data");
+    if (!json_is_object(d)) return;
+    if (strcmp(type, "ALBUM") == 0) readAlbum(e, d, out);
+    else if (strcmp(type, "PLAYLIST") == 0) readPlaylist(e, d, out);
+    else if (strcmp(type, "TRACK") == 0) readTrack(e, d, out);
+    else if (strcmp(type, "ARTIST") == 0) readArtist(e, d, out);
+    else if (strcmp(type, "MIX") == 0) readMix(e, d, out);
+}
+
+static void addHeader(ItemList *out, const char *title, const char *id)
+{
+    Item *h = addItem(out);
+    if (!h) return;
+    h->kind = ITEM_HEADER;
+    h->order = out->count - 1;
+    snprintf(h->title, sizeof h->title, "%s", title);
+    snprintf(h->id, sizeof h->id, "%s", id);
+}
+
+// "For you": the home feed's rows, each as an ITEM_HEADER followed by its items.
+static bool homeForYou(ItemList *out)
+{
+    json_t *o = api(HOME_FEED, out->error, sizeof out->error);
+    if (!o) return false;
+    json_t *mods = json_object_get(o, "items");
+    for (size_t m = 0; m < json_array_size(mods); m++) {
+        json_t *mod = json_array_get(mods, m);
+        json_t *items = json_object_get(mod, "items");
+        if (!json_array_size(items)) continue;
+        const char *title = jstr(mod, "title");
+        // Shortcuts is the phone app's grid of recent things (and web links such as Rewind):
+        // the same albums and playlists as Recently played, just below it.
+        if (strcmp(jstr(mod, "type"), "SHORTCUT_LIST") == 0) continue;
+        int header = out->count;
+        // "Because you listened to" rows name their album, artist or playlist in header.data.
+        char full[192];
+        json_t *hd = json_object_get(json_object_get(mod, "header"), "data");
+        const char *subj = *jstr(hd, "title") ? jstr(hd, "title") : jstr(hd, "name");
+        snprintf(full, sizeof full, "%s%s%s", title, *title && *subj ? " " : "", subj);
+        addHeader(out, *full ? full : "For you", jstr(mod, "moduleId"));
+        for (size_t i = 0; i < json_array_size(items) && i < 20; i++) readFeedEntry(json_array_get(items, i), out);
+        if (out->count == header + 1) out->count--;  // nothing we can show in it
+    }
+    json_decref(o);
+    // New Releases (the v1 home page's "New Albums"), as the second row.
+    ItemList nr = {0};
+    pageRowsWanted("pages/home?deviceType=PHONE&locale=en_GB", "New Albums", &nr);
+    if (nr.count > 1 && nr.items[0].kind == ITEM_HEADER) {
+        snprintf(nr.items[0].title, sizeof nr.items[0].title, "New Releases");
+        int at = out->count ? 1 : 0;  // after the first row
+        while (at < out->count && out->items[at].kind != ITEM_HEADER) at++;
+        Item *n = realloc(out->items, sizeof(Item) * (size_t)(out->count + nr.count));
+        if (n) {
+            out->items = n;
+            memmove(n + at + nr.count, n + at, sizeof(Item) * (size_t)(out->count - at));
+            memcpy(n + at, nr.items, sizeof(Item) * (size_t)nr.count);
+            out->count += nr.count;
+            for (int i = 0; i < out->count; i++) n[i].order = i;
+        }
+    }
+    itemListFree(&nr);
+    return out->count > 0;
+}
+
+// A promotion tile (Featured): an album or playlist given by id, with its own picture and text.
+static void readPromotion(json_t *e, ItemList *out)
+{
+    const char *type = jstr(e, "type");
+    bool album = strcmp(type, "ALBUM") == 0, playlist = strcmp(type, "PLAYLIST") == 0;
+    if (!album && !playlist) return;  // articles, videos, web links
+    Item *it = addItem(out);
+    if (!it) return;
+    it->kind = album ? ITEM_ALBUM : ITEM_PLAYLIST;
+    it->order = out->count - 1;
+    it->available = true;
+    snprintf(it->id, sizeof it->id, "%s", jstr(e, "artifactId"));
+    snprintf(it->title, sizeof it->title, "%s", *jstr(e, "shortHeader") ? jstr(e, "shortHeader") : jstr(e, "header"));
+    snprintf(it->subtitle, sizeof it->subtitle, "%s", jstr(e, "shortSubHeader"));
+    snprintf(it->artist, sizeof it->artist, "%s", jstr(e, "shortSubHeader"));
+    snprintf(it->cover, sizeof it->cover, "%s", jstr(e, "imageId"));
+}
+
+// Reads a v1 page's rows of albums, playlists, tracks, mixes and artists as Home rows,
+// skipping any row whose title is already there.
+static void readPageRows(json_t *page, ItemList *out)
+{
+    static const struct { const char *type; Reader read; } kinds[] = {
+        {"PLAYLIST_LIST", readPlaylist}, {"ALBUM_LIST", readAlbum}, {"TRACK_LIST", readTrack},
+        {"MIX_LIST", readMix}, {"ARTIST_LIST", readArtist}};
+    json_t *rows = json_object_get(page, "rows");
+    for (size_t r = 0; r < json_array_size(rows); r++) {
+        json_t *mods = json_object_get(json_array_get(rows, r), "modules");
+        for (size_t m = 0; m < json_array_size(mods); m++) {
+            json_t *mod = json_array_get(mods, m);
+            const char *type = jstr(mod, "type"), *title = jstr(mod, "title");
+            bool promo = strstr(type, "PROMOTIONS") != NULL;
+            Reader read = NULL;
+            for (size_t k = 0; k < sizeof kinds / sizeof kinds[0]; k++)
+                if (strcmp(type, kinds[k].type) == 0) read = kinds[k].read;
+            json_t *items = promo ? json_object_get(mod, "items")
+                                  : json_object_get(json_object_get(mod, "pagedList"), "items");
+            bool mixed = !read && !promo && json_array_size(items);  // items carry their own type
+            LOG("tidal: page module %s '%.40s', %d items", type, title, (int)json_array_size(items));
+            if ((!read && !promo && !mixed) || !json_array_size(items)) continue;
+            bool seen = false;
+            for (int i = 0; i < out->count && !seen; i++)
+                seen = out->items[i].kind == ITEM_HEADER && strcmp(out->items[i].title, *title ? title : "Featured") == 0;
+            if (seen) continue;
+            int header = out->count;
+            addHeader(out, *title ? title : "Featured", jstr(mod, "id"));
+            for (size_t i = 0; i < json_array_size(items) && i < 20; i++) {
+                json_t *e = json_array_get(items, i);
+                json_t *inner = json_object_get(e, "item");
+                if (promo) readPromotion(e, out);
+                else if (read) read(e, inner ? inner : e, out);
+                else if (inner) {  // {type, item}
+                    const char *t = jstr(e, "type");
+                    if (strcmp(t, "ALBUM") == 0) readAlbum(e, inner, out);
+                    else if (strcmp(t, "PLAYLIST") == 0) readPlaylist(e, inner, out);
+                    else if (strcmp(t, "TRACK") == 0) readTrack(e, inner, out);
+                    else if (strcmp(t, "MIX") == 0) readMix(e, inner, out);
+                    else if (strcmp(t, "ARTIST") == 0) readArtist(e, inner, out);
+                }
+            }
+            if (out->count == header + 1) out->count--;
+        }
+    }
+}
+
+// Rows of a v1 page (pages/album, pages/artist) whose titles contain one of `want`
+// (|-separated, any case), appended to out after an ITEM_HEADER each.
+static void pageRowsWanted(const char *path, const char *want, ItemList *out)
+{
+    char err[256];
+    json_t *o = api(path, err, sizeof err);
+    if (!o) {
+        LOG("tidal: %s: %s", path, err);
+        return;
+    }
+    ItemList rows = {0};
+    readPageRows(o, &rows);
+    json_decref(o);
+    bool keep = false;
+    for (int i = 0; i < rows.count; i++) {
+        Item *it = &rows.items[i];
+        if (it->kind == ITEM_HEADER) {
+            keep = false;
+            for (const char *w = want; *w && !keep;) {
+                const char *e = strchr(w, '|');
+                int n = e ? (int)(e - w) : (int)strlen(w);
+                char one[64];
+                snprintf(one, sizeof one, "%.*s", n, w);
+                keep = strcasestr(it->title, one) != NULL;
+                w += n + (e ? 1 : 0);
+            }
+        }
+        if (!keep) continue;
+        Item *c = addItem(out);
+        if (c) *c = *it, c->order = out->count - 1;
+    }
+    itemListFree(&rows);
+}
+
+void tidalAlbumRows(const char *album_id, ItemList *out)
+{
+    char p[160];
+    snprintf(p, sizeof p, "pages/album?albumId=%s&deviceType=PHONE&locale=en_GB", album_id);
+    pageRowsWanted(p, "More Albums|Related Albums|Related Artists", out);
+}
+
+// A v1 page (pages/genre_rock, pages/mood_chill...) as Home-style rows.
+bool tidalPage(const char *path, ItemList *out)
+{
+    memset(out, 0, sizeof *out);
+    char p[400];
+    snprintf(p, sizeof p, "%s%sdeviceType=PHONE&locale=en_GB", path, strchr(path, '?') ? "&" : "?");
+    json_t *o = api(p, out->error, sizeof out->error);
+    if (!o) return false;
+    readPageRows(o, out);
+    json_decref(o);
+    out->total = out->count;
+    LOG("tidal: page %s: %d items %s", path, out->count, out->error);
+    if (out->count) out->error[0] = 0;
+    return out->count > 0;
+}
+
+// The links of Explore's "Genres" or "Moods & Activities" cloud (`which` is matched against the
+// module title), as ITEM_MENU items whose id is the page's apiPath.
+bool tidalPageLinks(const char *which, ItemList *out)
+{
+    memset(out, 0, sizeof *out);
+    json_t *o = api("pages/explore?deviceType=PHONE&locale=en_GB", out->error, sizeof out->error);
+    if (!o) return false;
+    json_t *rows = json_object_get(o, "rows");
+    for (size_t r = 0; r < json_array_size(rows); r++) {
+        json_t *mods = json_object_get(json_array_get(rows, r), "modules");
+        for (size_t m = 0; m < json_array_size(mods); m++) {
+            json_t *mod = json_array_get(mods, m);
+            if (!strstr(jstr(mod, "type"), "PAGE_LINKS") || !strcasestr(jstr(mod, "title"), which)) continue;
+            json_t *items = json_object_get(json_object_get(mod, "pagedList"), "items");
+            if (!json_array_size(items)) items = json_object_get(mod, "items");
+            for (size_t i = 0; i < json_array_size(items); i++) {
+                json_t *e = json_array_get(items, i);
+                const char *path = jstr(e, "apiPath");
+                if (strncmp(path, "pages/", 6) != 0) continue;
+                Item *it = addItem(out);
+                if (!it) break;
+                it->kind = ITEM_MENU;
+                it->order = out->count - 1;
+                snprintf(it->id, sizeof it->id, "%s", path);
+                snprintf(it->title, sizeof it->title, "%s", jstr(e, "title"));
+            }
+        }
+    }
+    json_decref(o);
+    out->total = out->count;
+    LOG("tidal: %s links: %d", which, out->count);
+    if (!out->count && !out->error[0]) snprintf(out->error, sizeof out->error, "TIDAL sent no %s", which);
+    return out->count > 0;
+}
+
+// The editorial tab: rows of Genres and Moods (each opens its page), then TIDAL's own picks from its v1 home
+// page (new and updated playlists, staff picks and so on), then the Featured promotions on Explore.
+static void addLinkRow(ItemList *out, const char *title, const char *which)
+{
+    ItemList l;
+    tidalPageLinks(which, &l);
+    if (l.count) {
+        addHeader(out, title, which);
+        for (int i = 0; i < l.count; i++) {
+            Item *it = addItem(out);
+            if (it) *it = l.items[i], it->order = out->count - 1;
+        }
+    }
+    itemListFree(&l);
+}
+
+static bool homeExplore(ItemList *out)
+{
+    addLinkRow(out, "Genres", "Genres");
+    addLinkRow(out, "Moods", "Moods");
+    json_t *o = api("pages/home?deviceType=PHONE&locale=en_GB", out->error, sizeof out->error);
+    if (o) readPageRows(o, out);
+    json_decref(o);
+    char err[256] = "";
+    o = api("pages/explore?deviceType=PHONE&locale=en_GB", err, sizeof err);
+    if (o) readPageRows(o, out);
+    json_decref(o);
+    return out->count > 0;
+}
+
+bool tidalHome(int tab, ItemList *out)
+{
+    memset(out, 0, sizeof *out);
+    bool ok = tab == 1 ? homeExplore(out) : homeForYou(out);
+    out->total = out->count;
+    int rows = 0;
+    for (int i = 0; i < out->count; i++) rows += out->items[i].kind == ITEM_HEADER;
+    LOG("tidal: home tab %d: %d rows, %d items %s", tab, rows, out->count - rows, out->error);
+    if (ok) out->error[0] = 0;
+    return ok;
+}
+
 // TIDAL keeps play history, but its API only shows it as the "Recently played"
 // part of the home screen: most recent first, without times.
 bool tidalRecentlyPlayed(ItemList *out)
@@ -949,6 +1693,10 @@ bool tidalRecentlyPlayed(ItemList *out)
 
 void tidalCoverUrl(const char *cover, int size, char *out, int out_size)
 {
+    if (strncmp(cover, "mx-", 3) == 0) {
+        if (!mixImageUrl(cover, size, out, out_size)) out[0] = 0;
+        return;
+    }
     char path[64];
     snprintf(path, sizeof path, "%s", cover);
     for (char *c = path; *c; c++)
@@ -1217,11 +1965,15 @@ typedef struct {
     char **ids;
     int count, cap;
 } IdSet;
-static IdSet g_fav[3];  // ITEM_TRACK, ITEM_ALBUM, ITEM_PLAYLIST
+static IdSet g_fav[5];  // ITEM_TRACK, ITEM_ALBUM, ITEM_PLAYLIST, ITEM_ARTIST, ITEM_MIX (saved mixes)
 static Mutex g_fav_lock;
 static bool g_fav_loaded;
 
-static IdSet *favSet(ItemKind k) { return k == ITEM_TRACK ? &g_fav[0] : k == ITEM_ALBUM ? &g_fav[1] : k == ITEM_PLAYLIST ? &g_fav[2] : NULL; }
+static IdSet *favSet(ItemKind k)
+{
+    return k == ITEM_TRACK ? &g_fav[0] : k == ITEM_ALBUM ? &g_fav[1] : k == ITEM_PLAYLIST ? &g_fav[2]
+         : k == ITEM_ARTIST ? &g_fav[3] : k == ITEM_MIX ? &g_fav[4] : NULL;
+}
 
 static int idCmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
@@ -1263,6 +2015,47 @@ static void idSetPut(IdSet *s, const char *id, bool on)
     }
 }
 
+// The mixes the user has saved (liked): v2 favourites, in pages.
+static void favMixesLoad(void)
+{
+    IdSet fresh = {0};
+    char url[512], cursor[256] = "", err[256] = "";
+    for (int page = 0; page < 10; page++) {
+        snprintf(url, sizeof url, "https://api.tidal.com/v2/favorites/mixes?limit=50&locale=en_GB&deviceType=PHONE%s%s",
+                 *cursor ? "&cursor=" : "", cursor);
+        json_t *o = api(url, err, sizeof err);
+        if (!o) {
+            LOG("tidal: favourite mixes: %s", err);
+            break;
+        }
+        json_t *a = json_object_get(o, "items");
+        for (size_t i = 0; i < json_array_size(a); i++) {
+            json_t *e = json_array_get(a, i), *d = json_object_get(e, "data");
+            const char *id = *jstr(e, "id") ? jstr(e, "id") : jstr(d, "id");
+            if (*id) idSetPut(&fresh, id, true);
+        }
+        snprintf(cursor, sizeof cursor, "%s", jstr(o, "cursor"));
+        json_decref(o);
+        if (!*cursor || !json_array_size(a)) break;
+    }
+    mutexLock(&g_fav_lock);
+    for (int i = 0; i < g_fav[4].count; i++) free(g_fav[4].ids[i]);
+    free(g_fav[4].ids);
+    g_fav[4] = fresh;
+    mutexUnlock(&g_fav_lock);
+    LOG("tidal: favourite mixes: %d", fresh.count);
+}
+
+void tidalClearFavorites(void)
+{
+    g_fav_loaded = false;
+    for (int k = 0; k < 5; k++) {
+        for (int i = 0; i < g_fav[k].count; i++) free(g_fav[k].ids[i]);
+        free(g_fav[k].ids);
+        g_fav[k] = (IdSet){0};
+    }
+}
+
 bool tidalFavLoad(void)
 {
     static bool inited;
@@ -1277,9 +2070,9 @@ bool tidalFavLoad(void)
         LOG("tidal: favourite ids: %s", err);
         return false;
     }
-    static const char *const keys[3] = {"TRACK", "ALBUM", "PLAYLIST"};
-    IdSet fresh[3] = {{0}};
-    for (int k = 0; k < 3; k++) {
+    static const char *const keys[4] = {"TRACK", "ALBUM", "PLAYLIST", "ARTIST"};
+    IdSet fresh[4] = {{0}};
+    for (int k = 0; k < 4; k++) {
         json_t *a = json_object_get(o, keys[k]);
         size_t n = json_array_size(a);
         fresh[k].ids = calloc(n ? n : 1, sizeof(char *));
@@ -1296,14 +2089,16 @@ bool tidalFavLoad(void)
     }
     json_decref(o);
     mutexLock(&g_fav_lock);
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < 4; k++) {
         for (int i = 0; i < g_fav[k].count; i++) free(g_fav[k].ids[i]);
         free(g_fav[k].ids);
         g_fav[k] = fresh[k];
     }
     g_fav_loaded = true;
     mutexUnlock(&g_fav_lock);
-    LOG("tidal: favourites: %d tracks, %d albums, %d playlists", fresh[0].count, fresh[1].count, fresh[2].count);
+    favMixesLoad();
+    LOG("tidal: favourites: %d tracks, %d albums, %d playlists, %d artists", fresh[0].count, fresh[1].count,
+        fresh[2].count, fresh[3].count);
     return true;
 }
 
@@ -1329,8 +2124,8 @@ void tidalFavMark(ItemKind kind, const char *id, bool on)
 
 bool tidalSetFav(ItemKind kind, const char *id, bool on, char *err, int err_size)
 {
-    const char *what = kind == ITEM_TRACK ? "tracks" : kind == ITEM_ALBUM ? "albums" : "playlists";
-    const char *field = kind == ITEM_TRACK ? "trackIds" : kind == ITEM_ALBUM ? "albumIds" : "uuids";
+    const char *what = kind == ITEM_TRACK ? "tracks" : kind == ITEM_ALBUM ? "albums" : kind == ITEM_ARTIST ? "artists" : "playlists";
+    const char *field = kind == ITEM_TRACK ? "trackIds" : kind == ITEM_ALBUM ? "albumIds" : kind == ITEM_ARTIST ? "artistIds" : "uuids";
     char p[256], form[160] = "";
     NetResponse r;
     bool ok;
@@ -1411,4 +2206,115 @@ bool tidalPlaylistCreate(const char *title, char *uuid, int uuid_size, char *err
     }
     netResponseFree(&r);
     return ok;
+}
+
+// ---------------------------------------------------------------- editing the user's own playlists
+
+// The playlist's ETag, for If-None-Match (TIDAL refuses edits made against an old copy).
+static bool playlistEtag(const char *uuid, char *hdr, size_t size, char *err, int err_size)
+{
+    char p[160];
+    snprintf(p, sizeof p, "playlists/%s", uuid);
+    NetResponse r;
+    bool ok = apiSend("GET", p, NULL, NULL, &r, err, (size_t)err_size);
+    snprintf(hdr, size, "If-None-Match: %s", r.etag);
+    netResponseFree(&r);
+    return ok;
+}
+
+// Where the pos-th track (counting tracks only, as tidalPlaylistTracks lists them) sits among
+// all the playlist's items (videos too); -1 if it isn't there or isn't track_id.
+static int playlistRawIndex(const char *uuid, int pos, const char *track_id, char *err, int err_size)
+{
+    int tracks = 0;
+    for (int off = 0; off < 10000; off += 100) {
+        char p[200];
+        snprintf(p, sizeof p, "playlists/%s/items?limit=100&offset=%d", uuid, off);
+        json_t *o = api(p, err, (size_t)err_size);
+        if (!o) return -1;
+        json_t *items = json_object_get(o, "items");
+        size_t n = json_array_size(items);
+        for (size_t i = 0; i < n; i++) {
+            json_t *e = json_array_get(items, i);
+            if (strcmp(jstr(e, "type"), "track") != 0) continue;
+            if (tracks++ != pos) continue;
+            char id[32];
+            snprintf(id, sizeof id, "%lld", jint(json_object_get(e, "item"), "id"));
+            json_decref(o);
+            if (track_id && strcmp(id, track_id) != 0) {
+                snprintf(err, (size_t)err_size, "the playlist changed; refresh it and try again");
+                return -1;
+            }
+            return off + (int)i;
+        }
+        json_decref(o);
+        if (n < 100) break;
+    }
+    snprintf(err, (size_t)err_size, "that track isn't in the playlist any more");
+    return -1;
+}
+
+// One edit with the playlist's ETag; once more if it changed in between (412).
+static bool playlistEdit(const char *uuid, const char *method, const char *path, const char *form, char *err,
+                         int err_size)
+{
+    for (int attempt = 0; attempt < 2; attempt++) {
+        char hdr[200];
+        if (!playlistEtag(uuid, hdr, sizeof hdr, err, err_size)) return false;
+        NetResponse r;
+        bool ok = apiSend(method, path, form, hdr, &r, err, (size_t)err_size);
+        long st = r.status;
+        netResponseFree(&r);
+        if (ok) return true;
+        if (st != 412) return false;
+    }
+    return false;
+}
+
+bool tidalPlaylistRemove(const char *uuid, int pos, const char *track_id, char *err, int err_size)
+{
+    int at = playlistRawIndex(uuid, pos, track_id, err, err_size);
+    if (at < 0) return false;
+    char p[200];
+    snprintf(p, sizeof p, "playlists/%s/items/%d", uuid, at);
+    return playlistEdit(uuid, "DELETE", p, NULL, err, err_size);
+}
+
+bool tidalPlaylistMove(const char *uuid, int pos, const char *track_id, int dir, char *err, int err_size)
+{
+    int at = playlistRawIndex(uuid, pos, track_id, err, err_size);
+    if (at < 0) return false;
+    int other = playlistRawIndex(uuid, pos + dir, NULL, err, err_size);  // the track it swaps with
+    if (other < 0) return false;
+    // toIndex is where it ends up (checked on the console: items/0 toIndex=2 of 3 moved it last),
+    // so the place of the track it swaps with.
+    int to = other;
+    char p[200], form[48];
+    snprintf(p, sizeof p, "playlists/%s/items/%d", uuid, at);
+    snprintf(form, sizeof form, "toIndex=%d", to);
+    return playlistEdit(uuid, "POST", p, form, err, err_size);
+}
+
+bool tidalPlaylistRename(const char *uuid, const char *title, const char *description, char *err, int err_size)
+{
+    char p[160], form[1200] = "title=", desc[600] = "";
+    snprintf(p, sizeof p, "playlists/%s", uuid);
+    if (description) snprintf(desc, sizeof desc, "%s", description);
+    else {  // keep the one it has
+        json_t *o = api(p, err, (size_t)err_size);
+        if (!o) return false;
+        snprintf(desc, sizeof desc, "%s", jstr(o, "description"));
+        json_decref(o);
+    }
+    netUrlEncode(form, sizeof form, title);
+    strcat(form, "&description=");
+    netUrlEncode(form, sizeof form, desc);
+    return playlistEdit(uuid, "POST", p, form, err, err_size);
+}
+
+bool tidalPlaylistDelete(const char *uuid, char *err, int err_size)
+{
+    char p[160];
+    snprintf(p, sizeof p, "playlists/%s", uuid);
+    return playlistEdit(uuid, "DELETE", p, NULL, err, err_size);
 }
