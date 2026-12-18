@@ -23,8 +23,9 @@ static bool exists(const char *p) { struct stat st; return stat(p, &st) == 0; }
 
 bool bgInstalled(void) { return exists(WRAPPER_DST); }
 
-// One HTTP request to the plugin on localhost; true if it answered.
-static bool ask(int port, const char *req)
+// One HTTP request to the plugin on localhost; true if it answered 200 with want in the
+// reply (port 80 can be some other web server's).
+static bool ask(int port, const char *req, const char *want)
 {
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) return false;
@@ -36,11 +37,17 @@ static bool ask(int port, const char *req)
     bool ok = connect(s, (struct sockaddr *)&a, sizeof a) == 0;
     if (ok) {
         char buf[512];
-        ok = send(s, req, strlen(req), 0) > 0 && recv(s, buf, sizeof buf - 1, 0) > 0;
-        if (ok) {
-            buf[sizeof buf - 1] = 0;
-            ok = strstr(buf, " 200 ") != NULL;
+        ok = send(s, req, strlen(req), 0) > 0;
+        size_t got = 0;
+        while (ok && got < sizeof buf - 1) {  // the head and the body can come apart
+            ssize_t n = recv(s, buf + got, sizeof buf - 1 - got, 0);
+            if (n <= 0) break;
+            got += (size_t)n;
+            buf[got] = 0;
+            if (strstr(buf, want)) break;
         }
+        buf[got] = 0;
+        ok = ok && strstr(buf, " 200 ") && strstr(buf, want);
     }
     close(s);
     return ok;
@@ -49,15 +56,15 @@ static bool ask(int port, const char *req)
 bool bgHandOver(void)
 {
     if (!bgInstalled()) return false;
-    static const int ports[] = {80, 8080};
-    for (int i = 0; i < 2; i++) {
-        if (!ask(ports[i], "GET /api/x/info HTTP/1.0\r\n\r\n")) continue;  // not the plugin there
+    static const int ports[] = {80, 8433, 8080};  // (8080: plugins up to 0.90)
+    for (int i = 0; i < 3; i++) {
+        if (!ask(ports[i], "GET /api/x/info HTTP/1.0\r\n\r\n", "\"plugin\"")) continue;  // not the plugin there
         LOG("bgplugin: handing over from the background player (port %d)", ports[i]);
-        ask(ports[i], "POST /api/x/pause HTTP/1.0\r\nContent-Length: 0\r\n\r\n");
+        ask(ports[i], "POST /api/x/pause HTTP/1.0\r\nContent-Length: 0\r\n\r\n", " 200 ");
         u64 t0 = armGetSystemTick();
         while (armTicksToNs(armGetSystemTick() - t0) < 4000000000ULL) {
             svcSleepThread(40000000ULL);
-            if (!ask(ports[i], "GET /api/x/info HTTP/1.0\r\n\r\n")) break;
+            if (!ask(ports[i], "GET /api/x/info HTTP/1.0\r\n\r\n", "\"plugin\"")) break;
         }
         svcSleepThread(100000000ULL);  // a moment for the system to release its audio
         LOG("bgplugin: handed over after %.1f s", armTicksToNs(armGetSystemTick() - t0) / 1e9);

@@ -1591,6 +1591,7 @@ static int upcomingLocked(void)
 // Changes when anything in the queue does (the background player sends it to the app then).
 unsigned playerQueueHash(void)
 {
+    LINKED(return linkQueueSeq());
     mutexLock(&g_lock);
     unsigned h = 2166136261u;
 #define MIX(v) (h = (h ^ (unsigned)(v)) * 16777619u)

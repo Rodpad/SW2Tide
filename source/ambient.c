@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "gfx.h"
+#include "harness.h"
 int playerSamples(float *out, int n);  // player.c: the samples playing now, mono
 
 // ---------------------------------------------------------------- shared
@@ -15,6 +16,9 @@ typedef struct {
     float kick;                     // jumps to 1 on a beat, then decays
     float t;                        // seconds of animation (runs a bit faster when the music is busy)
     float glow;                     // 0..~1.3: beats and bass, risen quickly and eased off slowly, for glows
+    // The rest is relative to the track itself, so a quiet piece still "beats". These are not:
+    float loud;                     // how loud it really is, 0 (soft piano) .. 1 (a loud mix), eased
+    float hit;                      // how hard the last beat really was, 0..1
 } Feel;
 
 static Feel g_feel;
@@ -63,7 +67,18 @@ static void listen(bool playing, float dt)
     if (playing && !refractory && kick_rms > 0.001f &&
         kick_rms > bass_avg * 1.32f && kick_rms - previous > bass_ref * 0.065f) {
         f->kick = 1;
+        f->hit = fminf(1, fmaxf(0, (kick_rms - 0.03f) / 0.09f));
         refractory = 7;
+    }
+    f->loud += (fminf(1, fmaxf(0, (rms - 0.04f) / 0.14f)) - f->loud) * 0.02f;
+    {  // (for setting those levels: what this music measures)
+        static float top_rms, top_kick;
+        static int frames;
+        top_rms = fmaxf(top_rms, rms), top_kick = fmaxf(top_kick, kick_rms);
+        if (++frames >= 600) {
+            LOG("vis: level %.3f, bass %.3f at most; loud %.2f, last hit %.2f", top_rms, top_kick, f->loud, f->hit);
+            frames = 0, top_rms = top_kick = 0;
+        }
     }
     bass_avg += (kick_rms - bass_avg) * 0.085f;
     previous = kick_rms;
@@ -745,6 +760,464 @@ static void drawTerrain(uint32_t tint)
     gfxLightLines(lines, count);
 }
 
+// ---------------------------------------------------------------- gommage
+// Petals on the wind (Luke: the gommage and chroma of Clair Obscur, petals only; all our own
+// drawing). Colours take turns: one streams in for a while and stops, and after a short gap,
+// always the same, the next follows it across. Each beat is a puff of wind somewhere among the
+// petals, and the level sets how many come; nothing changes brightness with the music.
+// On its way over, a petal breaks down as the gommaged do: ash grey spreads from its tip, and
+// what has turned flakes off and blows away, until nothing is left.
+typedef struct {
+    float x, y, vx, vy, spin, rate, flip, flip_rate, depth, size, age;
+    float until;   // how far across it starts to break down
+    float gone;    // how much of it has: 0 whole .. 1 nothing left
+    float pace, owed;  // how fast, and the flakes due
+    float torn[7];  // how ragged its edge is, across it
+    uint8_t kind, shade;
+    bool on;
+} Petal;
+typedef struct { float x, y, vx, vy, spin, rate, flip, flip_rate, size, age, life; uint32_t from, ash; uint8_t form; bool on; } Flake;
+#define PETALS 420
+#define FLAKES 2400
+#define CHROMAS 4
+#define CHROMA_SECS 14.f   // how long a colour keeps coming
+#define CHROMA_GAP 1.f     // from its last petal to the next colour's first
+#define PUFFS 4
+#define PUFF_SECS 0.22f
+static Petal g_petals[PETALS];
+static Flake g_flakes[FLAKES];
+static int g_petal_next, g_flake_next;
+// The colours dissolving figures and chroma have in the game: red, white, gold, black.
+// Three shades each, where it faces the light and where it turns away.
+static const uint32_t CHROMA[CHROMAS][3][2] = {
+    // Matched by tone and hue to the petals in the game's key art (Luke, 18 Dec; measured from the
+    // soundtrack cover): a warm blood red, cream white with warm grey shadows, pale champagne gold.
+    {{RGB(204, 58, 46), RGB(84, 12, 9)}, {RGB(175, 34, 28), RGB(66, 8, 6)}, {RGB(222, 84, 68), RGB(104, 18, 14)}},
+    {{RGB(250, 248, 236), RGB(150, 148, 140)}, {RGB(232, 230, 218), RGB(128, 126, 120)}, {RGB(253, 253, 249), RGB(168, 165, 154)}},
+    {{RGB(244, 214, 160), RGB(112, 90, 66)}, {RGB(226, 192, 140), RGB(90, 72, 54)}, {RGB(250, 227, 175), RGB(134, 110, 82)}},
+    {{RGB(120, 118, 116), RGB(34, 33, 32)}, {RGB(96, 94, 92), RGB(24, 23, 23)}, {RGB(150, 148, 144), RGB(50, 48, 47)}},
+};
+static const uint32_t ASH[2] = {RGB(158, 156, 154), RGB(64, 63, 66)};
+
+// What is drawn this frame, handed over in one go.
+#define GOM_POLYS 12000
+#define GOM_POINTS 140000
+static GfxPoint *g_gp;
+static GfxPoly *g_gq;
+static int g_gpn, g_gqn;
+
+static uint32_t tone(uint32_t a, uint32_t b, float k)  // k 0: a .. 1: b
+{
+    int t = (int)(fminf(1, fmaxf(0, k)) * 256);
+    uint32_t rb = ((a & 0xff00ff) * (256 - t) + (b & 0xff00ff) * t) >> 8, g = ((a & 0xff00) * (256 - t) + (b & 0xff00) * t) >> 8;
+    return 0xff000000u | (rb & 0xff00ff) | (g & 0xff00);
+}
+
+static void petalAdd(int kind, float x, float y, float vx)
+{
+    Petal *p = &g_petals[g_petal_next];
+    g_petal_next = (g_petal_next + 1) % PETALS;
+    float z = frand();
+    z = 0.45f + 0.5f * z + 0.75f * z * z * z * z;  // mostly far and small, a few close by
+    *p = (Petal){.x = x, .y = y, .vx = vx * z, .vy = 40 * (frand() - 0.5f), .spin = frand(), .rate = 0.5f * (frand() - 0.5f),
+                 .flip = frand(), .flip_rate = 0.2f + 0.45f * frand(), .depth = z, .size = z * (9 + 5 * frand()),
+                 .until = fmaxf(x + 60, SCREEN_W * (0.22f + 0.85f * frand())), .pace = 0.45f + 0.35f * frand(),
+                 .kind = (uint8_t)kind, .shade = (uint8_t)(rand() % 3), .on = true};
+    for (int i = 0; i < 7; i++) p->torn[i] = 0.34f * frand();
+}
+
+// A petal is a cupped sheet seen as it turns over: bands side by side from one edge to the
+// other, each curved along the petal and lit by the way it faces.
+#define ALONG 16
+#define ALONG_SMALL 10
+#define ASHES 5  // steps from its colour to ash
+#define BUMP 46.f  // how deep its surface looks, in steps of light for a slope of 1
+static float g_petal_w[65];  // half its width, foot to tip
+
+static float petalWidth(float u)  // u -1 foot .. 1 tip
+{
+    float at = (fminf(1, fmaxf(-1, u)) + 1) * 32;
+    int i = at >= 64 ? 63 : (int)at;
+    return g_petal_w[i] + (g_petal_w[i + 1] - g_petal_w[i]) * (at - i);
+}
+
+// What a petal's surface is like (Luke: bump-mapped, as the game's petals look; worked out here,
+// nothing of theirs): broad soft folds that fan out from its foot, fine veins that fork on the
+// way to the tip, crinkles between, and a ruffled edge. Kept as slopes at three sizes.
+#define SKINS 3
+static const int SKIN_SIZE[SKINS] = {32, 64, 128};
+static GfxSlope g_skin[32 * 32 + 64 * 64 + 128 * 128];
+static const GfxSlope *const g_skins[SKINS] = {g_skin, g_skin + 32 * 32, g_skin + 32 * 32 + 64 * 64};
+static float g_petal_iw[65];  // 1 / petalWidth
+static uint32_t g_petal_ramp[CHROMAS][3][ASHES][GFX_RAMP];
+#define PETAL_BUMPS 3200
+static GfxBump *g_gb;
+static int g_gbn;
+
+static float skinNoise(float x, float y)
+{
+    int i = (int)floorf(x), j = (int)floorf(y);
+    float fx = x - i, fy = y - j, c[4];
+    for (int k = 0; k < 4; k++) {
+        uint32_t h = (uint32_t)(i + (k & 1)) * 374761393u + (uint32_t)(j + (k >> 1)) * 668265263u;
+        h = (h ^ (h >> 13)) * 1274126177u;
+        c[k] = ((h ^ (h >> 16)) & 0xffff) / 32767.5f - 1;
+    }
+    fx = fx * fx * (3 - 2 * fx), fy = fy * fy * (3 - 2 * fy);
+    return (c[0] + (c[1] - c[0]) * fx) * (1 - fy) + (c[2] + (c[3] - c[2]) * fx) * fy;
+}
+
+static float skinVein(float at)  // 1 on a vein, every whole number, falling away fast
+{
+    float d = fabsf(at - floorf(at + 0.5f)) * 2;
+    return (1 - d) * (1 - d) * (1 - d);
+}
+
+static float skinHeight(float u, float v, float *vein)  // u 0 foot .. 1 tip, v -1 .. 1
+{
+    float bend = v + 0.10f * skinNoise(u * 3, v * 2 + 9) * u;
+    float fork = fminf(1, fmaxf(0, (u - 0.35f) * 3));
+    *vein = skinVein(bend * 5) * (1 - 0.35f * u) + 0.75f * fork * skinVein(bend * 5 + 0.5f) + 0.4f * fork * u * skinVein(bend * 10 + 0.25f);
+    float fold = 0.07f * sinf(bend * 8.2f + 1.3f * skinNoise(u * 2 + 5, v)) * (0.35f + u);
+    float crinkle = 0.030f * skinNoise(u * 9, bend * 13) + 0.010f * skinNoise(u * 21, bend * 30);
+    float rim = fmaxf(fmaxf(0, u - 0.72f) / 0.28f, fmaxf(0, fabsf(v) - 0.7f) / 0.3f);
+    float ruffle = 0.07f * rim * rim * sinf(v * 13 + 8 * u + 2 * skinNoise(u * 4, v * 4));
+    return fold + crinkle + ruffle - 0.030f * *vein - 0.10f * expf(-40 * v * v) * (1 - u);
+}
+
+// Its shade from place to place (Luke: shades of the one colour, as a real petal): deep at the
+// foot and along the middle, paler to the tip and the rim, in soft streaks and blotches.
+static float skinShade(float u, float v)
+{
+    float streak = skinNoise(u * 2.2f + 3, v * 7 + 11), blotch = skinNoise(u * 4 + 20, v * 3 + 7);
+    float rim = fmaxf(fmaxf(0, u - 0.6f) / 0.4f, fmaxf(0, fabsf(v) - 0.55f) / 0.45f);
+    return -36 * (1 - u) * (1 - u) + 24 * u * u + 20 * rim * rim - 11 * expf(-14 * v * v) * (1 - 0.6f * u) + 16 * streak + 11 * blotch;
+}
+
+static void petalSkins(void)
+{
+    GfxSlope *out = g_skin;
+    float *h = malloc(sizeof *h * 130 * 130), *vein = malloc(sizeof *vein * 130 * 130);
+    for (int s = 0; s < SKINS && h && vein; s++) {
+        int n = SKIN_SIZE[s], w = n + 2;
+        for (int i = 0; i < w; i++)
+            for (int j = 0; j < w; j++) {  // the middle of 4 x 4 places, so fine lines fade on small petals
+                float sum = 0, veins = 0, one;
+                for (int k = 0; k < 16; k++) {
+                    sum += skinHeight((i - 1 + (k / 4 + 0.5f) / 4) / n, 2 * (j - 1 + (k % 4 + 0.5f) / 4) / n - 1, &one);
+                    veins += one;
+                }
+                h[i * w + j] = sum / 16, vein[i * w + j] = veins / 16;
+            }
+        for (int i = 1; i <= n; i++)
+            for (int j = 1; j <= n; j++) {
+                float du = (h[(i + 1) * w + j] - h[(i - 1) * w + j]) * n / 4, dv = (h[i * w + j + 1] - h[i * w + j - 1]) * n / 4;
+                *out++ = (GfxSlope){(int8_t)(127 * fmaxf(-1, fminf(1, du / 2))), (int8_t)(127 * fmaxf(-1, fminf(1, dv / 2))),
+                                    (int8_t)fmaxf(-60, fminf(60, skinShade((i - 0.5f) / n, 2 * (j - 0.5f) / n - 1) - 11 * vein[i * w + j])), 0};
+            }
+    }
+    free(h);
+    free(vein);
+    for (int i = 0; i <= 64; i++) g_petal_iw[i] = 1 / fmaxf(0.02f, petalWidth((i + 0.5f) / 32 - 1));
+    // From in shadow, through its two colours, to a little satin shine.
+    for (int k = 0; k < CHROMAS; k++)
+        for (int s = 0; s < 3; s++)
+            for (int a = 0; a < ASHES; a++)
+                for (int i = 0; i < GFX_RAMP; i++) {
+                    float ash = a / (ASHES - 1.f);
+                    uint32_t dark = tone(CHROMA[k][s][1], ASH[1], ash), light = tone(CHROMA[k][s][0], ASH[0], ash);
+                    g_petal_ramp[k][s][a][i] = i < 24 ? tone(tone(dark, RGB(0, 0, 0), 0.5f), dark, i / 24.f)
+                                             : i < 88 ? tone(dark, light, (i - 24) / 64.f)
+                                                      : tone(light, RGB(255, 250, 244), (i - 88) / 40.f * 0.5f);  // paler, then a satin shine
+                }
+}
+
+// The points along an unbroken petal, worked out once: u, half its width and how far it curls.
+typedef struct { float u, w, c; } Along;
+static Along g_along[2][ALONG + 1];  // small and big petals
+
+typedef struct { float x, y, len, ca, sa, ct, st, curl; } PetalPose;
+static PetalPose petalPose(const Petal *p)
+{
+    float ct = fsin(p->flip + 0.25f), st = fsin(p->flip);
+    return (PetalPose){p->x, p->y, p->size, fsin(p->spin + 0.25f), fsin(p->spin), ct, st, 0.26f * p->size * st};
+}
+
+// (u runs slower near both ends, so evenly spaced points make them round)
+static GfxPoint petalAt(const PetalPose *o, float u, float v)
+{
+    u = fsin(0.25f * fminf(1, fmaxf(-1, u)));
+    float a = u * o->len, b = 0.66f * o->len * petalWidth(u) * (v * o->ct + 0.5f * (v * v - 0.3f) * o->st) + o->curl * (u * u - 0.3f);
+    return (GfxPoint){o->x + a * o->ca - b * o->sa, o->y + a * o->sa + b * o->ca};
+}
+
+static void petalDraw(const Petal *p)
+{
+    float r = p->size * 1.4f;
+    if (p->x < -r || p->y < -r || p->x > SCREEN_W + r || p->y > SCREEN_H + r) return;
+    PetalPose o = petalPose(p);
+    int bands = p->size > 9 ? 4 : 3, along = p->size > 9 ? ALONG : ALONG_SMALL;
+    float across = 2 * p->size * gfxScale();  // its length in real pixels
+    int skin = across > 80 ? 2 : across > 36 ? 1 : 0;
+    // The light comes from the upper left; seen from behind, what was raised is sunk.
+    float la = -0.55f * o.ca - 0.83f * o.sa, lb = 0.55f * o.sa - 0.83f * o.ca;
+    // Broken down from the tip to here; ash reaches further, a step at a time.
+    float front = 1.34f - 2.4f * p->gone;
+    bool whole = p->gone <= 0;
+    if (g_gqn + bands * ASHES + 1 > GOM_POLYS || g_gpn + (bands * ASHES + 1) * 2 * (ALONG + 2) > GOM_POINTS || g_gbn + bands > PETAL_BUMPS) return;
+    {  // Its thickness (Luke: not paper-flat): the same outline a little way behind, as the edge
+       // you see when it turns side on. Drawn first, so the petal covers the rest of it.
+        // Only the sliver that shows is drawn: from the edge behind to just inside the petal's own.
+        float thick = (0.07f * p->size + 0.35f) * o.st;
+        float side = (thick > 0) == (o.ct > 0) ? -1 : 1, e0 = 1;
+        if (!whole) e0 = fmaxf(-1, fminf(1, front - p->torn[side < 0 ? 0 : 6] - 0.12f));
+        if (e0 > -0.9f && fabsf(thick) * gfxScale() > 0.6f) {
+            PetalPose under = o;
+            under.x += thick * o.sa, under.y -= thick * o.ca;
+            GfxPoint *q = g_gp + g_gpn;
+            for (int i = 0; i <= along; i++) {
+                float u = -1 + (e0 + 1) * i / along;
+                q[i] = petalAt(&under, u, side);
+                q[2 * along + 1 - i] = petalAt(&o, u, side * 0.7f);
+            }
+            const uint32_t *c = CHROMA[p->kind][p->shade];
+            uint32_t edge = tone(tone(c[1], c[0], 0.55f), tone(ASH[1], ASH[0], 0.5f), fminf(1, 2.5f * p->gone));
+            g_gq[g_gqn++] = (GfxPoly){tone(edge, RGB(0, 0, 0), 0.25f), 2 * along + 2, NULL, NULL};
+            g_gpn += 2 * along + 2;
+        }
+    }
+    for (int n = 0; n < bands; n++) {
+        int k = o.st > 0 ? n : bands - 1 - n;  // the far side first
+        float v0 = 2.f * k / bands - 1, v1 = v0 + 2.f / bands, mid = (v0 + v1) / 2;
+        // Each reaches a little under the next, which then covers the join.
+        if (n < bands - 1) *(o.st > 0 ? &v1 : &v0) += o.st > 0 ? 0.06f : -0.06f;
+        float lit[2], back = 0;
+        for (int e = 2; e >= 0; e--) {  // in its middle, which says which side this is, then at its edges
+            float v = e == 2 ? mid : e ? v1 : v0;
+            float tx = o.ct + v * o.st, tz = o.st - v * o.ct, face = (0.42f * tz + 0.9f * tx) / sqrtf(tx * tx + tz * tz + 0.0001f);
+            if (e == 2) back = face > 0 ? 1 : -0.72f;  // (its back is duller)
+            else lit[e] = fmaxf(0, face * back);
+        }
+        float m0 = v0 * o.ct + 0.5f * (v0 * v0 - 0.3f) * o.st, m1 = v1 * o.ct + 0.5f * (v1 * v1 - 0.3f) * o.st, dm = m1 - m0;
+        if (fabsf(dm) < 0.004f) dm = dm < 0 ? -0.004f : 0.004f;
+        GfxBump *bump = &g_gb[g_gbn++];
+        *bump = (GfxBump){o.x, o.y, o.ca, o.sa, 1 / o.len, o.curl, g_petal_iw, 1 / (0.66f * o.len), m0, (v1 - v0) / dm, v0, v1,
+                          24 + 60 * lit[0], 60 * (lit[1] - lit[0]) / (v1 - v0), dm > 0 ? BUMP * la : -BUMP * la, BUMP * lb,
+                          g_skins[skin], SKIN_SIZE[skin]};
+        m0 *= 0.66f * o.len, m1 *= 0.66f * o.len;
+        float t0 = p->torn[k * 6 / bands], t1 = p->torn[(k + 1) * 6 / bands], e0 = 1, e1 = 1;
+        if (!whole) {  // ragged where it has broken off
+            e0 = fminf(1, front - t0), e1 = fminf(1, front - t1);
+            if (e0 <= -0.98f && e1 <= -0.98f) continue;
+            e0 = fmaxf(-1, e0), e1 = fmaxf(-1, e1);
+        }
+        float a0 = -1, a1 = -1;
+        for (int part = whole ? ASHES - 1 : 0; part < ASHES; part++) {
+            // (as ragged as the edge). The ash starts beyond the tip and creeps in over the first
+            // moments: it used to cover the tip all at once as the breakdown began (Luke saw it on red).
+            float to = part == ASHES - 1 ? 2 : front - 1.05f + 0.22f * part + fmaxf(0, 1.6f - 6 * p->gone);
+            float b0 = fminf(to - 1.6f * t0, e0), b1 = fminf(to - 1.6f * t1, e1);
+            if (part == ASHES - 1) b0 = e0, b1 = e1;
+            if (b0 <= a0 && b1 <= a1) continue;
+            b0 = fmaxf(a0, b0), b1 = fmaxf(a1, b1);
+            int steps = whole ? along : 2 + (int)((fmaxf(b0, b1) - fminf(a0, a1)) * along / 2);
+            if (steps > ALONG) steps = ALONG;
+            GfxPoint *q = g_gp + g_gpn;
+            if (whole) {
+                const Along *l = g_along[p->size > 9];
+                for (int i = 0; i <= steps; i++) {
+                    float a = l[i].u * o.len, c = o.curl * l[i].c, e = m0 * l[i].w + c, f = m1 * l[i].w + c;
+                    float ax = o.x + a * o.ca, ay = o.y + a * o.sa;
+                    q[i] = (GfxPoint){ax - e * o.sa, ay + e * o.ca};
+                    q[2 * steps + 1 - i] = (GfxPoint){ax - f * o.sa, ay + f * o.ca};
+                }
+            } else for (int i = 0; i <= steps; i++) {
+                float t = (float)i / steps;
+                q[i] = petalAt(&o, a0 + (b0 - a0) * t, v0);
+                q[2 * steps + 1 - i] = petalAt(&o, a1 + (b1 - a1) * t, v1);
+            }
+            g_gq[g_gqn++] = (GfxPoly){0, 2 * steps + 2, bump, g_petal_ramp[p->kind][p->shade][whole ? 0 : part]};
+            g_gpn += 2 * steps + 2;
+            a0 = fmaxf(-1, b0 - 0.03f), a1 = fmaxf(-1, b1 - 0.03f);
+        }
+    }
+}
+
+// Pieces of ash come off along the broken edge: flakes that flutter, and specks of dust.
+static void petalShed(Petal *p, float dt)
+{
+    float was = p->gone;
+    p->gone += p->pace * dt;
+    if (p->gone >= 1) p->on = false;
+    PetalPose o = petalPose(p);
+    for (p->owed += (p->gone - was) * (16 + 14 * p->depth); p->owed >= 1; p->owed--) {
+        float v = 2 * frand() - 1, u = fminf(0.95f, 1.34f - 2.4f * p->gone - 0.34f * frand());
+        if (u < -0.95f) continue;
+        GfxPoint at = petalAt(&o, u, v);
+        bool dust = frand() < 0.45f;
+        float shade = frand();
+        Flake *f = &g_flakes[g_flake_next];
+        g_flake_next = (g_flake_next + 1) % FLAKES;
+        *f = (Flake){.x = at.x, .y = at.y, .vx = p->vx * 0.8f + 50 * (frand() - 0.5f), .vy = p->vy * 0.8f + 50 * (frand() - 0.65f),
+                     .spin = frand(), .rate = 1.6f * (frand() - 0.5f), .flip = frand(), .flip_rate = 0.4f + 0.9f * frand(),
+                     .size = dust ? p->depth * (0.5f + 0.6f * frand()) : p->size * (0.11f + 0.17f * frand()),
+                     .life = dust ? 1.2f + 1.6f * frand() : 0.9f + 1.3f * frand(),
+                     .from = tone(CHROMA[p->kind][p->shade][1], CHROMA[p->kind][p->shade][0], shade),
+                     .ash = tone(ASH[1], ASH[0], shade), .form = dust ? 255 : (uint8_t)(rand() % 4), .on = true};
+    }
+}
+
+static void flakeDraw(const Flake *f)
+{
+    static const float forms[4][5][2] = {{{1, 0.1f}, {0.2f, 0.75f}, {-0.8f, 0.5f}, {-0.7f, -0.6f}, {0.35f, -0.7f}},
+                                         {{1, -0.2f}, {0.3f, 0.5f}, {-0.35f, 0.9f}, {-1, -0.1f}, {-0.1f, -0.55f}},
+                                         {{0.9f, 0.5f}, {-0.2f, 0.35f}, {-1, 0.6f}, {-0.6f, -0.45f}, {0.5f, -0.6f}},
+                                         {{1, 0}, {0.45f, 0.4f}, {-0.55f, 0.65f}, {-0.9f, -0.3f}, {0.1f, -0.85f}}};
+    float k = f->age / f->life, size = f->size * (1 - k * k);
+    if (f->x < -9 || f->y < -9 || f->x > SCREEN_W + 9 || f->y > SCREEN_H + 9) return;
+    int count = f->form == 255 ? 4 : 5;
+    if (g_gqn >= GOM_POLYS || g_gpn + count > GOM_POINTS) return;
+    GfxPoint *q = g_gp + g_gpn;
+    if (count == 4) {
+        q[0] = (GfxPoint){f->x - size, f->y}, q[1] = (GfxPoint){f->x, f->y - size};
+        q[2] = (GfxPoint){f->x + size, f->y}, q[3] = (GfxPoint){f->x, f->y + size};
+    } else {
+        float ca = fsin(f->spin + 0.25f), sa = fsin(f->spin), thin = 0.2f + 0.8f * fabsf(fsin(f->flip));
+        for (int i = 0; i < 5; i++) {
+            float a = forms[f->form][i][0] * size, b = forms[f->form][i][1] * size * thin;
+            q[i] = (GfxPoint){f->x + a * ca - b * sa, f->y + a * sa + b * ca};
+        }
+    }
+    g_gpn += count;
+    g_gq[g_gqn++] = (GfxPoly){tone(tone(f->from, f->ash, 0.45f + 3 * f->age), ASH[1], k * 0.6f), count, NULL, NULL};
+}
+
+// The wind at x, y: to the right in slow eddies.
+static void windAt(float x, float y, float depth, float flow, float gust, float *wx, float *wy)
+{
+    float u = x / SCREEN_W, v = y / SCREEN_H;
+    *wx = 135 + 60 * fsin(v * 1.1f + flow * 0.045f) + 170 * gust * (0.6f + 0.4f * fsin(v * 0.8f + depth));
+    *wy = 8 + 75 * fsin(u * 1.2f - flow * 0.06f + v * 0.5f) - 70 * gust * fsin(u * 0.9f + 0.1f);
+}
+
+static void drawGommage(bool fresh, float dt)
+{
+    const Feel *f = &g_feel;
+    static float gust, pace, flow, shed, secs;
+    static int kind, puff_next;
+    static struct { float x, y, age, power; } puffs[PUFFS];
+    static float kick_was;
+    if (fresh) {
+        memset(g_petals, 0, sizeof g_petals);
+        memset(g_flakes, 0, sizeof g_flakes);
+        if (!g_gp) {
+            g_gp = malloc(GOM_POINTS * sizeof *g_gp);
+            g_gq = malloc(GOM_POLYS * sizeof *g_gq);
+            g_gb = malloc(PETAL_BUMPS * sizeof *g_gb);
+        }
+        for (int i = 0; i <= 64; i++) {  // a narrow foot, widest past the middle, a rounded end with the hint of a point
+            float t = i / 64.f;
+            g_petal_w[i] = 1.12f * powf(t, 0.8f) * powf(1 - powf(t, 3.4f), 0.62f) * 1.25f;
+        }
+        for (int big = 0; big < 2; big++)
+            for (int i = 0, n = big ? ALONG : ALONG_SMALL; i <= n; i++) {
+                float u = fsin(0.25f * (2.f * i / n - 1));
+                g_along[big][i] = (Along){u, petalWidth(u), u * u - 0.3f};
+            }
+        petalSkins();
+        gust = shed = secs = 0;
+        kind = 0;
+        for (int i = 0; i < PUFFS; i++) puffs[i].age = PUFF_SECS;
+        for (int i = 0; i < 70; i++) petalAdd(kind, SCREEN_W * (frand() * 0.8f - 0.1f), SCREEN_H * frand(), 130);
+    }
+    // Quiet music only drifts (Luke: no gusts without a real kick or loudness): the breeze and
+    // the pace go by how loud it really is, and a puff by how hard the beat really hit.
+    gust += (f->pulse * 0.3f * f->loud - gust) * 0.06f;  // the bass, as a breeze under the puffs
+    pace += (f->energy * (0.25f + 0.75f * f->loud) - pace) * 0.05f;
+    flow += dt * (0.5f + pace);
+    for (int i = 0; i < PUFFS; i++) puffs[i].age += dt;
+    if (f->kick > kick_was + 0.2f && f->hit > 0.12f) {  // a beat
+        puff_next = (puff_next + 1) % PUFFS;
+        puffs[puff_next].x = SCREEN_W * (0.05f + 0.6f * frand());
+        puffs[puff_next].y = SCREEN_H * (0.15f + 0.7f * frand());
+        puffs[puff_next].age = 0;
+        puffs[puff_next].power = (0.7f + 0.5f * f->pulse) * f->hit;
+    }
+    kick_was = f->kick;
+    if (!g_gp || !g_gq || !g_gb) return gfxClear(RGB(0, 0, 0));
+
+    secs += dt;
+    if (secs >= CHROMA_SECS + CHROMA_GAP) {
+        secs -= CHROMA_SECS + CHROMA_GAP;
+        kind = (kind + 1) % CHROMAS;
+    }
+    if (secs < CHROMA_SECS) {  // in from the left, most of them in a stream that wanders up and down
+        float stream = SCREEN_H * (0.45f + 0.34f * fsin(flow * 0.05f));
+        for (shed += dt * (20 + 20 * pace + 10 * gust); shed >= 1; shed--) {
+            float y = frand() < 0.6f ? stream + 300 * (frand() + frand() - 1) : SCREEN_H * (frand() * 1.2f - 0.15f);
+            petalAdd(kind, -24 - 50 * frand(), y, 130 + 80 * gust);
+        }
+    }
+    for (int i = 0; i < PETALS; i++) {
+        Petal *p = &g_petals[i];
+        if (!p->on) continue;
+        p->age += dt;
+        if (p->x > SCREEN_W + 30 || p->y > SCREEN_H + 60 || p->y < -70) {
+            p->on = false;
+            continue;
+        }
+        float wx, wy;
+        windAt(p->x, p->y, p->depth, flow, gust, &wx, &wy);
+        float ease = fminf(1, 1.6f * dt);
+        p->vx += (wx * p->depth - p->vx) * ease;
+        p->vy += (wy * p->depth - p->vy) * ease;
+        // A puff: a quick push outwards and along the wind, strongest at its middle, that also
+        // sets the petal tumbling; the wind then settles it again.
+        float tumble = 0;
+        for (int k = 0; k < PUFFS; k++) {
+            if (puffs[k].age >= PUFF_SECS) continue;
+            float dx = p->x - puffs[k].x, dy = p->y - puffs[k].y, d = sqrtf(dx * dx + dy * dy) + 1;
+            float near = fmaxf(0, 1 - d / 520);
+            float push = puffs[k].power * fsin(0.5f * puffs[k].age / PUFF_SECS) * p->depth;
+            float local = push * near * near * (3 - 2 * near) * 2000;
+            p->vx += (local * (0.55f + 0.6f * dx / d) + push * 150) * dt;
+            p->vy += (local * 0.75f * dy / d - push * 40) * dt;
+            tumble += push * (0.4f + 3 * near);
+        }
+        p->x += (p->vx + 16 * fsin(p->flip)) * dt;
+        p->y += (p->vy + 12 * fsin(p->flip + 0.25f)) * dt;
+        p->spin += p->rate * dt * (1 + gust + 2 * tumble);
+        p->flip += p->flip_rate * dt * (1 + 1.4f * gust + 3 * tumble);
+        if (p->x > p->until) petalShed(p, dt);
+    }
+    for (int i = 0; i < FLAKES; i++) {
+        Flake *a = &g_flakes[i];
+        if (!a->on) continue;
+        a->age += dt;
+        if (a->age >= a->life || a->x > SCREEN_W + 10) {
+            a->on = false;
+            continue;
+        }
+        float wx, wy;  // light, so the wind has it at once, and it lifts
+        windAt(a->x, a->y, 0.8f, flow, gust, &wx, &wy);
+        float ease = fminf(1, 1.1f * dt);
+        a->vx += (wx - a->vx) * ease;
+        a->vy += (wy - 45 - a->vy) * ease;
+        a->x += (a->vx + 14 * fsin(a->flip)) * dt;
+        a->y += (a->vy + 14 * fsin(a->flip + 0.25f)) * dt;
+        a->spin += a->rate * dt;
+        a->flip += a->flip_rate * dt;
+    }
+    g_gpn = g_gqn = g_gbn = 0;
+    for (int near = 0; near < 2; near++) {  // the close ones over the far ones, the ash between
+        for (int i = 0; i < PETALS; i++)
+            if (g_petals[i].on && (g_petals[i].depth > 0.95f) == near) petalDraw(&g_petals[i]);
+        for (int i = 0; i < FLAKES && !near; i++)
+            if (g_flakes[i].on) flakeDraw(&g_flakes[i]);
+    }
+    gfxPolys(RGB(0, 0, 0), g_gp, g_gq, g_gqn);  // pure black behind (Luke)
+}
+
 // ----------------------------------------------------------------
 
 void ambientDraw(int scene, bool playing, uint32_t tint, bool fresh, float dt)
@@ -761,5 +1234,6 @@ void ambientDraw(int scene, bool playing, uint32_t tint, bool fresh, float dt)
     case AMBIENT_JELLIES: drawJellies(tint, fresh, dt); break;
     case AMBIENT_COMETS: drawComets(tint, fresh, dt); break;
     case AMBIENT_TERRAIN: drawTerrain(tint); break;
+    case AMBIENT_GOMMAGE: drawGommage(fresh, dt); break;
     }
 }

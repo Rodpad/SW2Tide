@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include "../source/eq.h"
@@ -221,31 +222,10 @@ static void serve(int fd)
     free(buf);
 }
 
-static void linkMain(void *arg)
-{
-    (void)arg;
-    while (g_run) {
-        int c = accept(g_listen, NULL, NULL);
-        if (c < 0) {
-            if (!g_run) break;
-            svcSleepThread(200000000ULL);
-            continue;
-        }
-        int one = 1;
-        setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-        g_client = c;
-        serve(c);
-        g_client = -1;
-        close(c);
-        if (g_link_up) LOG("link: app gone; carrying on");
-        g_link_up = false;
-    }
-}
-
-bool coreLinkStart(void)
+static int openListen(void)
 {
     int s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) return false;
+    if (s < 0) return -1;
     int one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(LINK_PORT)};
@@ -253,8 +233,64 @@ bool coreLinkStart(void)
     if (bind(s, (struct sockaddr *)&a, sizeof a) != 0 || listen(s, 1) != 0) {
         LOG("link: can't listen on %d", LINK_PORT);
         close(s);
-        return false;
+        return -1;
     }
+    return s;
+}
+
+static void linkMain(void *arg)
+{
+    (void)arg;
+    u64 last_loop = armGetSystemTick(), next_ip = 0;
+    bool had_ip = true;
+    while (g_run) {
+        // Sleep kills a listening socket for good: a new one after it (as remote.c).
+        u64 now = armGetSystemTick();
+        bool renew = armTicksToNs(now - last_loop) > 5000000000ULL;
+        last_loop = now;
+        if (now >= next_ip) {
+            u32 ip = 0;
+            bool have = R_SUCCEEDED(nifmGetCurrentIpAddress(&ip)) && ip;
+            if (have && !had_ip) renew = true;
+            had_ip = have;
+            next_ip = now + armNsToTicks(2000000000ULL);
+        }
+        if (g_listen >= 0 && !renew) {
+            struct pollfd p = {g_listen, POLLIN, 0};
+            int r = poll(&p, 1, 250);
+            if (r == 0) continue;
+            renew = r < 0 || (p.revents & (POLLERR | POLLHUP | POLLNVAL));
+        }
+        if (!g_run) break;
+        if (renew || g_listen < 0) {
+            if (g_listen >= 0) close(g_listen);
+            g_listen = openListen();
+            if (g_listen < 0) svcSleepThread(500000000ULL);
+            continue;
+        }
+        int c = accept(g_listen, NULL, NULL);
+        if (c < 0) {
+            svcSleepThread(200000000ULL);
+            continue;
+        }
+        struct timeval tv = {5, 0};  // an app that's gone without a word can't hold us
+        setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+        int one = 1;
+        setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        g_client = c;
+        serve(c);
+        g_client = -1;
+        close(c);
+        last_loop = armGetSystemTick();
+        if (g_link_up) LOG("link: app gone; carrying on");
+        g_link_up = false;
+    }
+}
+
+bool coreLinkStart(void)
+{
+    int s = openListen();
+    if (s < 0) return false;
     g_listen = s;
     g_run = true;
     if (R_FAILED(threadCreate(&g_thread, linkMain, NULL, NULL, 0x10000, 0x2C, -2)) || R_FAILED(threadStart(&g_thread))) {
@@ -271,10 +307,9 @@ void coreLinkStop(void)
     if (!g_run) return;
     g_run = false;
     if (g_client >= 0) shutdown(g_client, SHUT_RDWR);
-    shutdown(g_listen, SHUT_RDWR);
-    close(g_listen);
-    threadWaitForExit(&g_thread);
+    threadWaitForExit(&g_thread);  // (it looks at g_run every 250 ms)
     threadClose(&g_thread);
+    if (g_listen >= 0) close(g_listen);
     g_listen = -1;
     g_link_up = false;
 }

@@ -810,12 +810,16 @@ static bool listAll(const char *path, const char *unwrap, Reader read, int max, 
     if (!o) return false;
     out->total = (int)jint(o, "totalNumberOfItems");
     int first = (int)json_array_size(json_object_get(o, "items"));
+    // The server's own page size. A page can hold fewer than that: the total counts tracks TIDAL
+    // leaves out (no longer available), and asking again from there repeats the last ones.
+    int served = (int)jint(o, "limit");
+    if (served <= 0) served = first;
     readPage(o, unwrap, read, out);
     json_decref(o);
     if (g_progress && !t_quiet) g_progress(out, g_progress_ctx);
     int want = out->total < max ? out->total : max;
-    if (first == 0 || first >= want) return true;
-    if (first < page_size) page_size = first;  // server's own page size
+    if (first == 0 || first >= want || served >= want) return true;
+    if (served < page_size) page_size = served;
 
     PageJob j = {.path = path, .page_size = page_size};
     j.pages = (want + page_size - 1) / page_size;
@@ -966,6 +970,46 @@ static void artistHeader(ItemList *out, const char *title, const char *id)
 }
 
 static void pageRowsWanted(const char *path, const char *want, ItemList *out);
+
+int tidalArtistsOf(ItemKind kind, const char *id, ArtistRef out[ARTISTS_MAX])
+{
+    static struct { ItemKind kind; char id[24]; int n; ArtistRef a[ARTISTS_MAX]; } seen[24];
+    static int next;
+    static Mutex lock;
+    if ((kind != ITEM_TRACK && kind != ITEM_ALBUM) || !id[0]) return 0;
+    mutexLock(&lock);
+    for (int i = 0; i < 24; i++)
+        if (seen[i].n && seen[i].kind == kind && !strcmp(seen[i].id, id)) {
+            int n = seen[i].n;
+            memcpy(out, seen[i].a, sizeof seen[i].a);
+            mutexUnlock(&lock);
+            return n;
+        }
+    mutexUnlock(&lock);
+    char p[96], err[256] = "";
+    snprintf(p, sizeof p, "%s/%s", kind == ITEM_ALBUM ? "albums" : "tracks", id);
+    json_t *o = api(p, err, sizeof err), *arr = json_object_get(o, "artists");
+    int n = 0;
+    memset(out, 0, sizeof(ArtistRef) * ARTISTS_MAX);
+    for (size_t i = 0; i < json_array_size(arr) && n < ARTISTS_MAX; i++) {
+        json_t *a = json_array_get(arr, i);
+        if (!jint(a, "id") || !*jstr(a, "name")) continue;
+        snprintf(out[n].id, sizeof out[n].id, "%lld", jint(a, "id"));
+        snprintf(out[n].name, sizeof out[n].name, "%s", jstr(a, "name"));
+        snprintf(out[n].cover, sizeof out[n].cover, "%s", jstr(a, "picture"));
+        n++;
+    }
+    json_decref(o);
+    LOG("tidal: %s has %d artists %s", p, n, err);
+    if (!n) return 0;
+    mutexLock(&lock);
+    seen[next].kind = kind, seen[next].n = n;
+    snprintf(seen[next].id, sizeof seen[next].id, "%s", id);
+    memcpy(seen[next].a, out, sizeof seen[next].a);
+    next = (next + 1) % 24;
+    mutexUnlock(&lock);
+    return n;
+}
 
 bool tidalArtist(const char *artist_id, ItemList *out)
 {

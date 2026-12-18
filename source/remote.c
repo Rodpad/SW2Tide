@@ -16,6 +16,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "harness.h"
@@ -48,6 +49,11 @@ static int g_vis_count;
 // Requests waiting for the fetch thread (accepted sockets with their request).
 typedef struct {
     int fd;
+    u32 ip;          // who is asking
+    char admin[40];  // their party admin cookie, if any
+    char guest[40];  // which guest they are: an id their browser made up
+    char name[100];  // and the name they gave
+    bool guest_view;  // an admin looking at it as a guest
     char method[8];
     char path[64];
     char query[1024];
@@ -126,16 +132,21 @@ static bool sendAll(int fd, const void *data, size_t len)
     return true;
 }
 
-static void reply(int fd, int code, const char *type, const void *body, size_t len)
+static void replyWith(int fd, int code, const char *type, const char *more, const void *body, size_t len)
 {
-    char head[300];
-    const char *msg = code == 200 ? "OK" : code == 404 ? "Not Found" : code == 400 ? "Bad Request" : "Error";
+    char head[500];
+    const char *msg = code == 200 ? "OK" : code == 403 ? "Forbidden" : code == 404 ? "Not Found" : code == 400 ? "Bad Request" : "Error";
     int n = snprintf(head, sizeof head,
                      "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nCache-Control: no-store\r\n"
-                     "Connection: close\r\n\r\n",
-                     code, msg, type, len);
+                     "Connection: close\r\n%s\r\n",
+                     code, msg, type, len, more);
     sendAll(fd, head, n);
     if (len) sendAll(fd, body, len);
+}
+
+static void reply(int fd, int code, const char *type, const void *body, size_t len)
+{
+    replyWith(fd, code, type, "", body, len);
 }
 
 static void replyJson(int fd, json_t *o)
@@ -194,6 +205,237 @@ static int paramInt(const char *query, const char *name, int dflt)
     char v[24];
     if (!param(query, name, v, sizeof v) || !v[0]) return dflt;
     return atoi(v);
+}
+
+// ---------------------------------------------------------------- party mode
+
+#define PARTY_FILE APP_DIR "/party.json"
+#define ADMINS 16
+#define TRIES 5  // wrong passwords from one device before it has to wait a minute
+static Mutex g_party_lock;
+static struct {
+    bool on;
+    char salt[33], hash[65];  // of the password; "" when there is none
+    char admins[ADMINS][65];  // hashes of the cookies given out
+    int next;
+    PartyLimit lim[2];        // Add to queue, Play next
+} g_party;
+static const PartyLimit LIM_DEFAULT[2] = {{false, 5, 30}, {false, 1, 30}};
+static bool limitOk(const PartyLimit *l) { return l->n >= 1 && l->n <= 99 && l->mins >= 1 && l->mins <= PARTY_MINS_MAX; }
+static struct { u32 ip; int wrong; u64 until; } g_tries[16];
+static int g_tries_next;
+
+static void toHex(const u8 *in, size_t n, char *out)
+{
+    for (size_t i = 0; i < n; i++) snprintf(out + 2 * i, 3, "%02x", in[i]);
+}
+
+// SHA-256 of salt and text; with more rounds, of the last hash with them after it, over and over.
+static void hashOf(const char *salt, const char *text, int rounds, char out[65])
+{
+    u8 h[32] = {0}, buf[32 + 256];
+    int n = snprintf((char *)buf + 32, sizeof buf - 32, "%s%s", salt, text);
+    if (n > (int)sizeof buf - 33) n = (int)sizeof buf - 33;
+    for (int i = 0; i < rounds; i++) {
+        memcpy(buf, h, 32);
+        sha256CalculateHash(h, buf, 32 + (size_t)n);
+    }
+    toHex(h, 32, out);
+}
+
+static bool sameHash(const char *a, const char *b)
+{
+    unsigned d = 0;
+    if (strlen(a) != 64 || strlen(b) != 64) return false;
+    for (int i = 0; i < 64; i++) d |= (unsigned)(a[i] ^ b[i]);
+    return d == 0;
+}
+
+static void partyLoad(void)
+{
+    json_t *o = json_load_file(PARTY_FILE, 0, NULL);
+    mutexLock(&g_party_lock);
+    memset(&g_party, 0, sizeof g_party);
+    memcpy(g_party.lim, LIM_DEFAULT, sizeof g_party.lim);
+    if (o) {
+        for (int i = 0; i < 2; i++) {
+            json_t *v = json_array_get(json_object_get(o, "limits"), (size_t)i);
+            PartyLimit l = {json_is_true(json_object_get(v, "on")), (int)json_integer_value(json_object_get(v, "n")),
+                            (int)json_integer_value(json_object_get(v, "mins"))};
+            if (limitOk(&l)) g_party.lim[i] = l;
+        }
+        const char *salt = json_string_value(json_object_get(o, "salt")), *hash = json_string_value(json_object_get(o, "hash"));
+        g_party.on = json_is_true(json_object_get(o, "on"));
+        snprintf(g_party.salt, sizeof g_party.salt, "%s", salt ? salt : "");
+        snprintf(g_party.hash, sizeof g_party.hash, "%s", hash ? hash : "");
+        json_t *a = json_object_get(o, "admins");
+        for (size_t i = 0; i < json_array_size(a) && i < ADMINS; i++) {
+            const char *t = json_string_value(json_array_get(a, i));
+            snprintf(g_party.admins[i], sizeof g_party.admins[i], "%s", t ? t : "");
+        }
+        g_party.next = (int)(json_array_size(a) % ADMINS);
+    }
+    mutexUnlock(&g_party_lock);
+    json_decref(o);
+}
+
+static bool partySave(void)  // (with g_party_lock held)
+{
+    json_t *o = json_pack("{s:b, s:s, s:s}", "on", g_party.on, "salt", g_party.salt, "hash", g_party.hash), *a = json_array();
+    for (int i = 0; i < ADMINS; i++)
+        if (g_party.admins[i][0]) json_array_append_new(a, json_string(g_party.admins[i]));
+    json_object_set_new(o, "admins", a);
+    a = json_array();
+    for (int i = 0; i < 2; i++)
+        json_array_append_new(a, json_pack("{s:b, s:i, s:i}", "on", g_party.lim[i].on, "n", g_party.lim[i].n, "mins", g_party.lim[i].mins));
+    json_object_set_new(o, "limits", a);
+    bool ok = json_dump_file(o, PARTY_FILE ".new", JSON_COMPACT) == 0;
+    json_decref(o);
+    if (!ok) return false;
+    remove(PARTY_FILE);
+    return rename(PARTY_FILE ".new", PARTY_FILE) == 0;
+}
+
+bool remotePartyOn(void) { return g_party.on; }
+bool remotePartyHasPassword(void) { return g_party.hash[0] != 0; }
+
+void remotePartySet(bool on)
+{
+    mutexLock(&g_party_lock);
+    g_party.on = on;
+    if (!on) memset(g_party.admins, 0, sizeof g_party.admins), g_party.next = 0;
+    if (!partySave()) LOG("remote: couldn't save party mode");
+    mutexUnlock(&g_party_lock);
+}
+
+bool remotePartySetPassword(const char *pw)
+{
+    u8 r[16];
+    randomGet(r, sizeof r);
+    mutexLock(&g_party_lock);
+    toHex(r, sizeof r, g_party.salt);
+    hashOf(g_party.salt, pw, 5000, g_party.hash);
+    memset(g_party.admins, 0, sizeof g_party.admins);
+    g_party.next = 0;
+    bool ok = partySave();
+    mutexUnlock(&g_party_lock);
+    return ok;
+}
+
+PartyLimit remotePartyLimit(int which) { return g_party.lim[which ? 1 : 0]; }
+
+void remotePartySetLimit(int which, PartyLimit l)
+{
+    if (!limitOk(&l)) return;
+    mutexLock(&g_party_lock);
+    g_party.lim[which ? 1 : 0] = l;
+    if (!partySave()) LOG("remote: couldn't save the party limits");
+    mutexUnlock(&g_party_lock);
+    LOG("remote: guests' %s limit %s, %d every %d min", which ? "play next" : "queue", l.on ? "on" : "off", l.n, l.mins);
+}
+
+// Cookies go 12 hours after they were last used (Luke): the page asks for its state all the time,
+// and each answer to an admin gives theirs another 12. The guest's own are renewed by the page.
+static void adminCookie(const char *value, char *head, size_t size)
+{
+    snprintf(head, size, "Set-Cookie: sw2admin=%s; Path=/; Max-Age=43200; HttpOnly; SameSite=Strict\r\n", value);
+}
+
+static bool isAdmin(const Job *j)
+{
+    if (strlen(j->admin) != 32) return false;
+    char h[65];
+    hashOf("", j->admin, 1, h);
+    bool yes = false;
+    mutexLock(&g_party_lock);
+    for (int i = 0; i < ADMINS; i++) yes |= sameHash(h, g_party.admins[i]);
+    mutexUnlock(&g_party_lock);
+    return yes;
+}
+
+// What a guest may ask for: anything not named here is refused. No library, no account, no controls.
+static bool guestMay(const Job *j)
+{
+    static const char *open[] = {"/", "/index.html", "/favicon.ico", "/api/state", "/api/queue", "/api/artists",
+                                 "/api/party/login", "/api/party/logout", "/api/party/mine", "/api/party/name", "/api/x/info"};
+    for (size_t i = 0; i < sizeof open / sizeof open[0]; i++)
+        if (!strcmp(j->path, open[i])) return true;
+    // The app taking over from the plugin, on the console itself (bgplugin.c).
+    if (!strcmp(j->path, "/api/x/pause")) return j->ip == htonl(INADDR_LOOPBACK);
+    if (!strcmp(j->path, "/api/list") || !strcmp(j->path, "/api/add")) {
+        static const char *lists[] = {"search", "album", "playlist", "mix", "artist", "top"};
+        char src[24];
+        param(j->query, "src", src, sizeof src);
+        for (size_t i = 0; i < sizeof lists / sizeof lists[0]; i++)
+            if (!strcmp(src, lists[i])) return true;
+    }
+    return false;
+}
+
+static void handlePartyLogin(const Job *j)
+{
+    char pw[128], h[65];
+    param(j->query, "pw", pw, sizeof pw);
+    u64 now = armTicksToNs(armGetSystemTick()) / 1000000000ull;
+    int t = -1;
+    for (int i = 0; i < 16; i++)
+        if (g_tries[i].ip == j->ip) t = i;
+    if (t < 0) {
+        t = g_tries_next, g_tries_next = (g_tries_next + 1) % 16;
+        g_tries[t].ip = j->ip, g_tries[t].wrong = 0, g_tries[t].until = 0;
+    }
+    if (strcmp(j->method, "POST")) return replyOk(j->fd, "Use POST");
+    if (!remotePartyHasPassword()) return replyOk(j->fd, "No party admin password is set on the Switch");
+    if (now < g_tries[t].until) return replyOk(j->fd, "Too many tries: wait a minute");
+    mutexLock(&g_party_lock);
+    hashOf(g_party.salt, pw, 5000, h);
+    bool right = sameHash(h, g_party.hash);
+    char cookie[33] = "";
+    if (right) {
+        u8 r[16];
+        randomGet(r, sizeof r);
+        toHex(r, sizeof r, cookie);
+        hashOf("", cookie, 1, g_party.admins[g_party.next]);
+        g_party.next = (g_party.next + 1) % ADMINS;
+        if (!partySave()) LOG("remote: couldn't save the party admin");
+    }
+    mutexUnlock(&g_party_lock);
+    LOG("remote: party admin %s", right ? "signed in" : "password wrong");
+    if (!right) {
+        if (++g_tries[t].wrong >= TRIES) g_tries[t].wrong = 0, g_tries[t].until = now + 60;
+        return replyOk(j->fd, "Wrong password");
+    }
+    g_tries[t].wrong = 0;
+    char head[160];
+    adminCookie(cookie, head, sizeof head);
+    replyWith(j->fd, 200, "application/json", head, "{\"ok\":true}", 11);
+}
+
+static void handlePartyLogout(const Job *j)
+{
+    char h[65];
+    hashOf("", j->admin, 1, h);
+    mutexLock(&g_party_lock);
+    bool had = false;
+    for (int i = 0; i < ADMINS; i++)
+        if (sameHash(h, g_party.admins[i])) g_party.admins[i][0] = 0, had = true;
+    if (had) partySave();
+    mutexUnlock(&g_party_lock);
+    replyWith(j->fd, 200, "application/json", "Set-Cookie: sw2admin=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict\r\n",
+              "{\"ok\":true}", 11);
+}
+
+// Guests don't see what the account's owner has liked.
+static void dropFavs(json_t *o)
+{
+    const char *k;
+    json_t *v;
+    size_t i;
+    if (json_is_object(o)) {
+        json_object_del(o, "fav");
+        json_object_foreach(o, k, v) dropFavs(v);
+    } else if (json_is_array(o))
+        json_array_foreach(o, i, v) dropFavs(v);
 }
 
 // ---------------------------------------------------------------- JSON
@@ -257,8 +499,334 @@ static const char *stateName(PlayerState s)
     }
 }
 
-static void handleState(int fd)
+// ---------------------------------------------------------------- guests' songs
+
+// Every song a guest queues is followed until it has played: the tag (Item.updated, which tracks
+// don't use) goes with it through the queue, the background player and the saved queue.
+#define PICKS_FILE APP_DIR "/party-picks.json"
+#define PICKS_MAX 300
+#define PICK_KEEP (12 * 3600)  // seconds a song stays on the guest's page once it is over (Luke)
+enum { PICK_WAITING, PICK_PLAYING, PICK_PLAYED, PICK_SKIPPED, PICK_REMOVED };
+typedef struct {
+    long long id, added, done;  // unix time
+    u32 ip;
+    char who[40], name[100];
+    int next, state, missing;
+    Item item;
+} Pick;
+static Mutex g_pick_lock;
+static Pick *g_picks;
+static int g_pick_count;
+static unsigned g_pick_names;  // goes up when a guest changes their name
+static struct { double pos, dur; long long at; bool running; } g_pick_play;  // the one playing, when last looked at
+
+static void picksSave(void)  // (with g_pick_lock held)
 {
+    json_t *a = json_array();
+    for (int i = 0; i < g_pick_count; i++) {
+        const Pick *p = &g_picks[i];
+        json_t *o = json_object();
+        json_object_set_new(o, "id", json_integer(p->id));
+        json_object_set_new(o, "added", json_integer(p->added));
+        json_object_set_new(o, "done", json_integer(p->done));
+        json_object_set_new(o, "ip", json_integer(p->ip));
+        json_object_set_new(o, "who", json_string(p->who));
+        json_object_set_new(o, "name", json_string(p->name));
+        json_object_set_new(o, "next", json_integer(p->next));
+        json_object_set_new(o, "state", json_integer(p->state));
+        json_object_set_new(o, "track", json_string(p->item.id));
+        json_object_set_new(o, "title", json_string(p->item.title));
+        json_object_set_new(o, "artist", json_string(p->item.artist));
+        json_object_set_new(o, "album", json_string(p->item.album));
+        json_object_set_new(o, "cover", json_string(p->item.cover));
+        json_object_set_new(o, "album_id", json_string(p->item.album_id));
+        json_object_set_new(o, "artist_id", json_string(p->item.artist_id));
+        json_object_set_new(o, "dur", json_integer(p->item.duration));
+        json_array_append_new(a, o);
+    }
+    if (json_dump_file(a, PICKS_FILE ".new", JSON_COMPACT) == 0) {
+        remove(PICKS_FILE);
+        rename(PICKS_FILE ".new", PICKS_FILE);
+    } else LOG("remote: couldn't save the guests' songs");
+    json_decref(a);
+}
+
+static void picksLoad(void)
+{
+    json_t *a = json_load_file(PICKS_FILE, 0, NULL);
+    mutexLock(&g_pick_lock);
+    free(g_picks);
+    g_picks = NULL;
+    g_pick_count = 0;
+    memset(&g_pick_play, 0, sizeof g_pick_play);
+    size_t n = json_array_size(a);
+    if (n > PICKS_MAX) n = PICKS_MAX;
+    if (n && (g_picks = calloc(n, sizeof *g_picks)))
+        for (size_t i = 0; i < n; i++) {
+            json_t *o = json_array_get(a, i);
+            Pick *p = &g_picks[g_pick_count];
+#define NUM(k) json_integer_value(json_object_get(o, k))
+#define STR(f, k) do { const char *v = json_string_value(json_object_get(o, k)); snprintf(f, sizeof f, "%s", v ? v : ""); } while (0)
+            p->id = NUM("id"), p->added = NUM("added"), p->done = NUM("done"), p->ip = (u32)NUM("ip");
+            p->next = NUM("next") != 0, p->state = (int)NUM("state"), p->item.duration = (int)NUM("dur");
+            STR(p->who, "who"); STR(p->name, "name"); STR(p->item.id, "track"); STR(p->item.title, "title"); STR(p->item.artist, "artist");
+            STR(p->item.album, "album"); STR(p->item.cover, "cover"); STR(p->item.album_id, "album_id"); STR(p->item.artist_id, "artist_id");
+#undef NUM
+#undef STR
+            p->item.kind = ITEM_TRACK, p->item.available = true;
+            if (p->id) g_pick_count++;
+        }
+    mutexUnlock(&g_pick_lock);
+    json_decref(a);
+}
+
+// The user's queue, as tags, with how many seconds of it come before each. (Read in pieces: Items are big.)
+typedef struct { long long id; int before; } QTag;
+static QTag *queueTags(int *count)
+{
+    enum { STEP = 32 };
+    int total = playerQueueItems(QUEUE_USER, 0, NULL, 0), n = 0, before = 0;
+    *count = 0;
+    if (total <= 0) return NULL;
+    QTag *t = malloc(sizeof *t * (size_t)total);
+    Item *buf = malloc(sizeof *buf * STEP);
+    while (t && buf && n < total) {
+        int now = playerQueueItems(QUEUE_USER, n, buf, STEP), got = now - n < STEP ? now - n : STEP;
+        if (got <= 0) break;
+        for (int i = 0; i < got && n < total; i++, n++) {
+            t[n].id = buf[i].updated, t[n].before = before;
+            before += buf[i].duration;
+        }
+    }
+    free(buf);
+    if (t) *count = n;
+    return t;
+}
+
+// Once a second: moves each song on from waiting to playing to played, and forgets old ones.
+static void picksWatch(void)
+{
+    long long now = time(NULL);
+    bool live = false, changed = false;
+    mutexLock(&g_pick_lock);
+    int keep = 0;
+    for (int i = 0; i < g_pick_count; i++) {
+        Pick *p = &g_picks[i];
+        if (p->state >= PICK_PLAYED && now - p->done >= PICK_KEEP) {
+            changed = true;
+            continue;
+        }
+        live |= p->state <= PICK_PLAYING || (p->state == PICK_REMOVED && now - p->done < 600);  // (a removal can be undone)
+        if (keep != i) g_picks[keep] = *p;
+        keep++;
+    }
+    g_pick_count = keep;
+    if (changed) picksSave();
+    mutexUnlock(&g_pick_lock);
+    if (!live) return;
+
+    PlayerStatus ps;
+    playerStatus(&ps);
+    if (!ps.track.id[0]) return;  // nothing loaded (yet): the queue may still be on its way
+    int nt;
+    QTag *t = queueTags(&nt);
+    changed = false;
+    mutexLock(&g_pick_lock);
+    // Where the one playing had got to by now (looked at before the next one takes its place).
+    const double at = g_pick_play.pos + (g_pick_play.running ? (double)(now - g_pick_play.at) : 0), d = g_pick_play.dur;
+    for (int i = 0; i < g_pick_count; i++) {
+        Pick *p = &g_picks[i];
+        int was = p->state;
+        bool current = ps.track.updated == p->id, queued = false;
+        for (int k = 0; k < nt && !queued; k++) queued = t[k].id == p->id;
+        if (current && (was == PICK_WAITING || was == PICK_REMOVED)) p->state = PICK_PLAYING;
+        else if (was == PICK_PLAYING && (!current || (ps.ended && ps.state == PLAYER_STOPPED))) {
+            // Well short of its end, somebody skipped it (a crossfade ends it a little early).
+            p->state = current || d <= 0 || at >= d - 20 || at >= d * 0.9 ? PICK_PLAYED : PICK_SKIPPED;
+            p->done = now;
+        } else if (queued) {
+            p->missing = 0;
+            if (was == PICK_REMOVED) p->state = PICK_WAITING;
+        } else if (was == PICK_WAITING && now - p->added > 10 && ++p->missing >= 3) {
+            p->state = PICK_REMOVED;
+            p->done = now;
+        }
+        if (p->state == PICK_PLAYING) {
+            g_pick_play.pos = ps.position, g_pick_play.at = now, g_pick_play.running = ps.state == PLAYER_PLAYING;
+            g_pick_play.dur = ps.duration > 0 ? ps.duration : p->item.duration;
+        }
+        changed |= p->state != was;
+    }
+    if (changed) picksSave();
+    mutexUnlock(&g_pick_lock);
+    free(t);
+}
+
+static bool pickIsFrom(const Pick *p, const Job *j) { return j->guest[0] ? !strcmp(p->who, j->guest) : p->ip == j->ip; }
+
+// What this guest has left of a limit (-1: no limit), and the seconds until they get the next one
+// back. Counted by browser and by address, so a private tab doesn't start again. (g_pick_lock held)
+static void limitState(const Job *j, int which, int *left, int *wait)
+{
+    PartyLimit l = remotePartyLimit(which);
+    *left = -1, *wait = 0;
+    if (!l.on) return;
+    long long now = time(NULL), win = l.mins * 60LL, t[PICKS_MAX];
+    int used = 0;
+    for (int i = 0; i < g_pick_count && used < PICKS_MAX; i++) {
+        const Pick *p = &g_picks[i];
+        if (p->next != which || now - p->added >= win || (!pickIsFrom(p, j) && p->ip != j->ip)) continue;
+        int k = used++;
+        for (; k > 0 && t[k - 1] > p->added; k--) t[k] = t[k - 1];
+        t[k] = p->added;  // oldest first
+    }
+    *left = used < l.n ? l.n - used : 0;
+    if (!used) return;
+    long long w = t[used >= l.n ? used - l.n : 0] + win - now;
+    *wait = (int)(w < 1 ? 1 : w > win ? win : w);
+}
+
+// {add: {on, n, mins}, next: {...}}, for a guest with what they have left.
+static json_t *limitsJson(const Job *j, bool guest)
+{
+    json_t *o = json_object();
+    for (int i = 0; i < 2; i++) {
+        PartyLimit l = remotePartyLimit(i);
+        json_t *v = json_pack("{s:b, s:i, s:i}", "on", l.on, "n", l.n, "mins", l.mins);
+        if (guest) {
+            int left, wait;
+            mutexLock(&g_pick_lock);
+            limitState(j, i, &left, &wait);
+            mutexUnlock(&g_pick_lock);
+            json_object_set_new(v, "left", json_integer(left));
+            json_object_set_new(v, "wait", json_integer(wait));
+        }
+        json_object_set_new(o, i ? "next" : "add", v);
+    }
+    return o;
+}
+
+// Takes one of the guest's songs and tags the item; 0 when they are out, -1 when the list is full.
+static int pickAdd(const Job *j, int which, Item *it)
+{
+    static int serial;
+    int left, wait;
+    mutexLock(&g_pick_lock);
+    limitState(j, which, &left, &wait);
+    Pick *m = left && g_pick_count < PICKS_MAX ? realloc(g_picks, sizeof *m * (size_t)(g_pick_count + 1)) : NULL;
+    if (m) {
+        g_picks = m;
+        Pick *p = &g_picks[g_pick_count++];
+        memset(p, 0, sizeof *p);
+        p->added = time(NULL);
+        p->id = p->added * 1000 + serial++ % 1000;
+        p->ip = j->ip;
+        p->next = which;
+        snprintf(p->who, sizeof p->who, "%s", j->guest);
+        snprintf(p->name, sizeof p->name, "%s", j->name);
+        it->updated = p->id;
+        p->item = *it;
+        picksSave();
+    }
+    mutexUnlock(&g_pick_lock);
+    return m ? 1 : left ? -1 : 0;
+}
+
+static void pickDrop(long long id)
+{
+    mutexLock(&g_pick_lock);
+    for (int i = 0; i < g_pick_count; i++)
+        if (g_picks[i].id == id) {
+            memmove(g_picks + i, g_picks + i + 1, sizeof *g_picks * (size_t)(--g_pick_count - i));
+            picksSave();
+            break;
+        }
+    mutexUnlock(&g_pick_lock);
+}
+
+bool remoteQueuedBy(const Item *it, char *out, size_t size)
+{
+    bool found = false;
+    if (!it->updated) return false;
+    mutexLock(&g_pick_lock);
+    for (int i = 0; i < g_pick_count && !found; i++)
+        if ((found = g_picks[i].id == it->updated)) snprintf(out, size, "%s", g_picks[i].name[0] ? g_picks[i].name : "a guest");
+    mutexUnlock(&g_pick_lock);
+    return found;
+}
+
+// A guest gave a name, or changed it: their songs so far get it too.
+static void handlePartyName(const Job *j)
+{
+    if (strcmp(j->method, "POST")) return replyOk(j->fd, "Use POST");
+    if (!j->guest[0] || !j->name[0]) return replyOk(j->fd, "Enter a name");
+    bool changed = false;
+    mutexLock(&g_pick_lock);
+    for (int i = 0; i < g_pick_count; i++)
+        if (!strcmp(g_picks[i].who, j->guest) && strcmp(g_picks[i].name, j->name)) {
+            snprintf(g_picks[i].name, sizeof g_picks[i].name, "%s", j->name);
+            changed = true;
+        }
+    if (changed) picksSave(), g_pick_names++;
+    mutexUnlock(&g_pick_lock);
+    replyOk(j->fd, NULL);
+}
+
+static void dropFavs(json_t *o);
+
+// A guest's Home: their songs, with the place in the queue (pos, 1 is next), seconds until it
+// plays (eta; -1 while the song before is on repeat) or since it was over (ago).
+static void handleMine(const Job *j)
+{
+    static const char *names[] = {"waiting", "playing", "played", "skipped", "removed"};
+    PlayerStatus ps;
+    playerStatus(&ps);
+    int nt;
+    QTag *t = queueTags(&nt);
+    double d = ps.duration > 0 ? ps.duration : ps.track.duration, rest = d > ps.position ? d - ps.position : 0;
+    json_t *o = json_object(), *a = json_array();
+    long long now = time(NULL);
+    mutexLock(&g_pick_lock);
+    for (int i = 0; i < g_pick_count; i++) {
+        const Pick *p = &g_picks[i];
+        if (!pickIsFrom(p, j)) continue;
+        json_t *v = itemJson(&p->item);
+        json_object_set_new(v, "state", json_string(names[p->state >= 0 && p->state <= PICK_REMOVED ? p->state : PICK_REMOVED]));
+        for (int k = 0; p->state == PICK_WAITING && k < nt; k++)
+            if (t[k].id == p->id) {
+                json_object_set_new(v, "pos", json_integer(k + 1));
+                json_object_set_new(v, "eta", json_integer(ps.repeat == REPEAT_ONE ? -1 : (int)rest + t[k].before));
+                break;
+            }
+        if (p->state >= PICK_PLAYED) json_object_set_new(v, "ago", json_integer(now > p->done ? now - p->done : 0));
+        json_array_append_new(a, v);
+    }
+    mutexUnlock(&g_pick_lock);
+    free(t);
+    dropFavs(a);
+    json_object_set_new(o, "items", a);
+    json_object_set_new(o, "running", json_boolean(ps.state == PLAYER_PLAYING || ps.state == PLAYER_LOADING));
+    replyJson(j->fd, o);
+}
+
+static void handlePartyLimits(const Job *j)
+{
+    if (strcmp(j->method, "POST")) return replyOk(j->fd, "Use POST");
+    PartyLimit l[2];
+    for (int i = 0; i < 2; i++) {
+        l[i].on = paramInt(j->query, i ? "next_on" : "add_on", 0) != 0;
+        l[i].n = paramInt(j->query, i ? "next_n" : "add_n", 0);
+        l[i].mins = paramInt(j->query, i ? "next_mins" : "add_mins", 0);
+        if (!l[i].on && !limitOk(&l[i])) l[i] = remotePartyLimit(i), l[i].on = false;
+        if (!limitOk(&l[i])) return replyOk(j->fd, "Use 1 to 99 songs, and up to 12 hours");
+    }
+    for (int i = 0; i < 2; i++) remotePartySetLimit(i, l[i]);
+    replyOk(j->fd, NULL);
+}
+
+static void handleState(const Job *j, bool guest)
+{
+    int fd = j->fd;
     PlayerStatus ps;
     playerStatus(&ps);
     json_t *o = json_object();
@@ -282,6 +850,7 @@ static void handleState(int fd)
     json_object_set_new(o, "codec", json_string(ps.codec));
     json_object_set_new(o, "context", json_string(ps.context));
     json_object_set_new(o, "queued", json_integer(ps.queue_count));
+    json_object_set_new(o, "qv", json_integer(playerQueueHash() + g_pick_names));  // the queue changed: the page gets it again
     if (ps.state == PLAYER_ERROR) json_object_set_new(o, "error", json_string(ps.error));
     mutexLock(&g_lock);
     json_object_set_new(o, "screen", json_string(g_ui_screen));
@@ -294,13 +863,26 @@ static void handleState(int fd)
     json_t *names = json_array();
     for (int i = 0; i < g_vis_count; i++) json_array_append_new(names, json_string(g_vis_names[i]));
     json_object_set_new(o, "vis_names", names);
-    json_object_set_new(o, "user", json_string(tidalUserName() ? tidalUserName() : ""));
+    json_object_set_new(o, "user", json_string(!guest && tidalUserName() ? tidalUserName() : ""));
     json_object_set_new(o, "signed_in", json_boolean(tidalSignedIn()));
-    json_object_set_new(o, "user_pic", json_string(tidalSignedIn() ? tidalUserPicture() : ""));
-    replyJson(fd, o);
+    json_object_set_new(o, "user_pic", json_string(!guest && tidalSignedIn() ? tidalUserPicture() : ""));
+    json_object_set_new(o, "party", json_boolean(remotePartyOn()));
+    json_object_set_new(o, "guest", json_boolean(guest));
+    bool admin = remotePartyOn() && isAdmin(j);
+    json_object_set_new(o, "admin", json_boolean(admin));  // (guest too: an admin in the guest view)
+    json_object_set_new(o, "party_pw", json_boolean(remotePartyHasPassword()));
+    if (remotePartyOn()) json_object_set_new(o, "limits", limitsJson(j, guest));
+    if (guest) dropFavs(o);
+    char more[160] = "";
+    if (admin) adminCookie(j->admin, more, sizeof more);  // (isAdmin has checked it)
+    char *s = json_dumps(o, JSON_COMPACT);
+    if (s) replyWith(fd, 200, "application/json", more, s, strlen(s));
+    else reply(fd, 500, "application/json", "{\"error\":\"json\"}", 16);
+    free(s);
+    json_decref(o);
 }
 
-static void handleQueue(int fd)
+static void handleQueue(int fd, bool guest)
 {
     json_t *o = json_object();
     Item *buf = malloc(sizeof(Item) * 200);
@@ -310,7 +892,10 @@ static void handleQueue(int fd)
         json_t *a = json_array();
         for (int i = 0; i < n; i++) {
             buf[i].kind = ITEM_TRACK;
-            json_array_append_new(a, itemJson(&buf[i]));
+            json_t *v = itemJson(&buf[i]);
+            char by[100];
+            if (!guest && remoteQueuedBy(&buf[i], by, sizeof by)) json_object_set_new(v, "by", json_string(by));
+            json_array_append_new(a, v);
         }
         json_object_set_new(o, sec == QUEUE_USER ? "user" : "next", a);
         json_object_set_new(o, sec == QUEUE_USER ? "user_total" : "next_total", json_integer(total));
@@ -321,9 +906,13 @@ static void handleQueue(int fd)
     if (ps.track.id[0]) {
         Item t = ps.track;
         t.kind = ITEM_TRACK;
-        json_object_set_new(o, "now", itemJson(&t));
+        json_t *v = itemJson(&t);
+        char by[100];
+        if (!guest && remoteQueuedBy(&t, by, sizeof by)) json_object_set_new(v, "by", json_string(by));
+        json_object_set_new(o, "now", v);
     }
     json_object_set_new(o, "context", json_string(ps.context));
+    if (guest) dropFavs(o);
     replyJson(fd, o);
 }
 
@@ -460,7 +1049,7 @@ static void applySort(ItemList *l, const char *query)
     sortItems(l->items, l->count, (SortKey)key, paramInt(query, "rev", 0) != 0);
 }
 
-static void handleList(int fd, const char *query)
+static void handleList(int fd, const char *query, bool guest)
 {
     char key[300], name[160];
     if (!listKey(query, key, sizeof key, name, sizeof name)) {
@@ -500,6 +1089,7 @@ static void handleList(int fd, const char *query)
     json_object_set_new(o, "name", json_string(name));
     if (!ok || l.error[0]) json_object_set_new(o, "error", json_string(l.error[0] ? l.error : "Couldn't load it"));
     free(l.items);
+    if (guest) dropFavs(o);
     replyJson(fd, o);
 }
 
@@ -518,8 +1108,10 @@ static bool tracksOf(const Item *it, ItemList *out)
     return getList(key, out, false);
 }
 
-static void handlePlay(int fd, const char *query, bool add)
+static void handlePlay(const Job *j, bool add, bool guest)
 {
+    int fd = j->fd;
+    const char *query = j->query;
     char key[300], name[160];
     if (!listKey(query, key, sizeof key, name, sizeof name)) {
         replyOk(fd, "unknown list");
@@ -532,6 +1124,16 @@ static void handlePlay(int fd, const char *query, bool add)
     if (i >= l.count) {
         free(l.items);
         replyOk(fd, "That list changed: try again");
+        return;
+    }
+    if (guest && (!add || i < 0 || l.items[i].kind != ITEM_TRACK)) {
+        free(l.items);
+        replyOk(fd, "Party mode: add one song at a time");
+        return;
+    }
+    if (guest && !l.items[i].available) {
+        free(l.items);
+        replyOk(fd, "This track isn't available to stream");
         return;
     }
     RemoteCmd c = {0};
@@ -573,6 +1175,22 @@ static void handlePlay(int fd, const char *query, bool add)
     if (!c.items || !c.count) {
         free(c.items);
         replyOk(fd, "Nothing to play");
+        return;
+    }
+    for (int k = 0; k < c.count; k++)
+        if (c.items[k].kind == ITEM_TRACK) c.items[k].updated = 0;  // (a guest's tag from an earlier play)
+    if (guest) {
+        int got = pickAdd(j, c.a, &c.items[0]);
+        long long id = c.items[0].updated;
+        bool ok = got > 0 && post(&c);
+        if (got > 0 && !ok) pickDrop(id);
+        if (got <= 0) free(c.items);
+        json_t *o = json_object();
+        json_object_set_new(o, "ok", json_boolean(ok));
+        if (!ok) json_object_set_new(o, "error", json_string(got > 0 ? "Busy, try again" : got < 0 ? "The party queue is full" : "You've used up your songs for now"));
+        if (!got) json_object_set_new(o, "out", json_true());
+        json_object_set_new(o, "limits", limitsJson(j, true));
+        replyJson(fd, o);
         return;
     }
     replyOk(fd, post(&c) ? NULL : "Busy, try again");
@@ -665,12 +1283,39 @@ static void handleCmd(int fd, const char *query)
 static bool slowPath(const char *path)
 {
     return !strcmp(path, "/api/list") || !strcmp(path, "/api/play") || !strcmp(path, "/api/add") ||
-           !strcmp(path, "/api/radio") || (g_route && !strncmp(path, "/api/x/", 7));
+           !strcmp(path, "/api/radio") || !strcmp(path, "/api/artists") || (g_route && !strncmp(path, "/api/x/", 7));
 }
 
-static void serve(int fd, const char *method, const char *path, const char *query)
+// Every artist of a track or album, for "Go to artist": k=track|album&id=
+static void handleArtists(int fd, const char *query)
 {
-    (void)method;
+    char k[16], id[24];
+    param(query, "k", k, sizeof k);
+    param(query, "id", id, sizeof id);
+    ArtistRef a[ARTISTS_MAX];
+    int n = tidalArtistsOf(!strcmp(k, "album") ? ITEM_ALBUM : ITEM_TRACK, id, a);
+    json_t *o = json_object(), *l = json_array();
+    for (int i = 0; i < n; i++) {
+        json_t *e = json_pack("{s:s, s:s}", "id", a[i].id, "t", a[i].name);
+        char url[512] = "";
+        if (a[i].cover[0]) tidalCoverUrl(a[i].cover, 320, url, sizeof url);
+        if (url[0]) json_object_set_new(e, "art", json_string(url));
+        json_array_append_new(l, e);
+    }
+    json_object_set_new(o, "artists", l);
+    replyJson(fd, o);
+}
+
+static void serve(const Job *j)
+{
+    int fd = j->fd;
+    const char *method = j->method, *path = j->path, *query = j->query;
+    bool guest = remotePartyOn() && (j->guest_view || !isAdmin(j));
+    if (guest && !guestMay(j)) {
+        static const char no[] = "{\"ok\":false,\"error\":\"Party mode: only the party admin can do that\"}";
+        reply(fd, 403, "application/json", no, sizeof no - 1);
+        return;
+    }
     if (!strcmp(path, "/") || !strcmp(path, "/index.html")) {
         // development: a page pushed to the SD card wins, read fresh each time, so page
         // changes show without restarting the app or the plugin (delete it for releases)
@@ -691,19 +1336,31 @@ static void serve(int fd, const char *method, const char *path, const char *quer
         if (g_page) reply(fd, 200, "text/html; charset=utf-8", g_page, g_page_len);
         else reply(fd, 500, "text/plain", "remote.html missing from romfs\n", 31);
     } else if (!strcmp(path, "/api/state")) {
-        handleState(fd);
+        handleState(j, guest);
     } else if (!strcmp(path, "/api/queue")) {
-        handleQueue(fd);
+        handleQueue(fd, guest);
     } else if (!strcmp(path, "/api/cmd")) {
         handleCmd(fd, query);
     } else if (!strcmp(path, "/api/list")) {
-        handleList(fd, query);
+        handleList(fd, query, guest);
     } else if (!strcmp(path, "/api/play")) {
-        handlePlay(fd, query, false);
+        handlePlay(j, false, guest);
     } else if (!strcmp(path, "/api/add")) {
-        handlePlay(fd, query, true);
+        handlePlay(j, true, guest);
     } else if (!strcmp(path, "/api/radio")) {
         handleRadio(fd, query);
+    } else if (!strcmp(path, "/api/party/login")) {
+        handlePartyLogin(j);
+    } else if (!strcmp(path, "/api/party/logout")) {
+        handlePartyLogout(j);
+    } else if (!strcmp(path, "/api/party/mine")) {
+        handleMine(j);
+    } else if (!strcmp(path, "/api/party/name")) {
+        handlePartyName(j);
+    } else if (!strcmp(path, "/api/party/limits")) {
+        handlePartyLimits(j);
+    } else if (!strcmp(path, "/api/artists")) {
+        handleArtists(fd, query);
     } else if (g_route && !strncmp(path, "/api/x/", 7)) {
         json_t *o = g_route(method, path, query);
         if (o) replyJson(fd, o);
@@ -721,9 +1378,39 @@ static void closeClient(int fd)
     close(fd);
 }
 
-// Reads the request line; true with method, path and query filled in.
-static bool readRequest(int fd, char *method, char *path, size_t ps, char *query, size_t qs)
+// A guest's name as we keep it: whole UTF-8 characters (TIDAL's names are, a cookie need not be),
+// nothing invisible or that turns text around, no more than 24 of them.
+static void cleanName(char *s)
 {
+    const u8 *p = (const u8 *)s;
+    char *o = s;
+    int chars = 0;
+    while (*p && chars < 24) {
+        int n = *p < 0x80 ? 1 : *p >= 0xC2 && *p < 0xE0 ? 2 : *p >= 0xE0 && *p < 0xF0 ? 3 : *p >= 0xF0 && *p < 0xF5 ? 4 : 0;
+        u32 c = n == 1 ? *p : n ? *p & (0x7F >> n) : 0;
+        for (int i = 1; i < n; i++) {
+            if ((p[i] & 0xC0) != 0x80) { n = 0; break; }
+            c = c << 6 | (p[i] & 0x3F);
+        }
+        if (!n || (n == 3 && (c < 0x800 || (c >= 0xD800 && c < 0xE000))) || (n == 4 && (c < 0x10000 || c > 0x10FFFF))) {
+            p++;
+            continue;
+        }
+        bool skip = c < 0x20 || (c >= 0x7F && c < 0xA0) || (c >= 0x200B && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E) ||
+                    (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF || (c == ' ' && (o == s || o[-1] == ' '));
+        if (!skip) memmove(o, p, (size_t)n), o += n, chars++;
+        p += n;
+    }
+    while (o > s && o[-1] == ' ') o--;
+    *o = 0;
+}
+
+// Reads the request line; true with method, path and query filled in.
+static bool readRequest(Job *j)
+{
+    int fd = j->fd;
+    char *method = j->method, *path = j->path, *query = j->query;
+    size_t ps = sizeof j->path, qs = sizeof j->query;
     struct timeval tv = {5, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
@@ -735,6 +1422,24 @@ static bool readRequest(int fd, char *method, char *path, size_t ps, char *query
         len += (size_t)n;
         req[len] = 0;
         if (strstr(req, "\r\n\r\n")) break;
+    }
+    if (!strstr(req, "\r\n\r\n")) return false;  // headers too long for us
+    struct sockaddr_in who = {0};
+    socklen_t wl = sizeof who;
+    if (getpeername(fd, (struct sockaddr *)&who, &wl) == 0) j->ip = who.sin_addr.s_addr;
+    const char *ck = strcasestr(req, "\r\nCookie:"), *end = ck ? strstr(ck + 2, "\r\n") : NULL;
+    const char *adm = ck ? strstr(ck, "sw2admin=") : NULL;
+    if (adm && adm < end) snprintf(j->admin, sizeof j->admin, "%.*s", (int)strcspn(adm + 9, "; \r"), adm + 9);
+    const char *gst = ck ? strstr(ck, "sw2guest=") : NULL;
+    if (gst && gst < end) snprintf(j->guest, sizeof j->guest, "%.*s", (int)strspn(gst + 9, "0123456789abcdef"), gst + 9);
+    const char *gv = ck ? strstr(ck, "sw2view=guest") : NULL;
+    j->guest_view = gv && gv < end;
+    const char *nm = ck ? strstr(ck, "sw2name=") : NULL;
+    if (nm && nm < end) {
+        char enc[400];
+        snprintf(enc, sizeof enc, "%.*s", (int)strcspn(nm, "; \r"), nm);
+        param(enc, "sw2name", j->name, sizeof j->name);
+        cleanName(j->name);
     }
     char target[2048];
     if (sscanf(req, "%7s %2047s", method, target) != 2) return false;
@@ -763,7 +1468,8 @@ static bool readRequest(int fd, char *method, char *path, size_t ps, char *query
     return true;
 }
 
-static void updateUrl(void)
+// True when the network has just come back (after sleep, or Wi-Fi dropping).
+static bool updateUrl(void)
 {
     u32 ip = 0;
     char url[48] = "";
@@ -773,11 +1479,23 @@ static void updateUrl(void)
         else snprintf(url, sizeof url, "http://%s:%d", inet_ntoa(a), g_port);
     }
     mutexLock(&g_lock);
+    bool back = url[0] && !g_url[0];
     if (strcmp(url, g_url)) {
         snprintf(g_url, sizeof g_url, "%s", url);
         if (url[0]) LOG("remote: phone remote at %s", url);
     }
     mutexUnlock(&g_lock);
+    return back;
+}
+
+// Sleep kills a listening socket for good (no error from accept, nobody can connect), so it
+// is replaced after sleep, when the network comes back and whenever poll reports an error.
+static void dropListen(const char *why)
+{
+    if (g_listen < 0) return;
+    LOG("remote: new listening socket (%s)", why);
+    close(g_listen);
+    g_listen = -1;
 }
 
 static bool openListen(int port)
@@ -803,8 +1521,15 @@ static bool openListen(int port)
 static void serverMain(void *arg)
 {
     (void)arg;
-    u64 next_url = 0;
+    u64 next_url = 0, next_picks = 0, last_loop = armGetSystemTick();
     while (g_run) {
+        u64 t = armGetSystemTick();
+        if (armTicksToNs(t - last_loop) > 5000000000ull) dropListen("the console slept");
+        last_loop = t;
+        if (t >= next_picks) {
+            next_picks = t + armNsToTicks(1000000000ull);
+            picksWatch();
+        }
         if (!g_enabled) {  // switched off in Settings: nobody can connect
             if (g_listen >= 0) {
                 close(g_listen);
@@ -828,15 +1553,30 @@ static void serverMain(void *arg)
                 if (openListen(REMOTE_PORT)) close(old);
                 else g_listen = old, g_port = old_port;
             }
-            updateUrl();
             next_url = now + armNsToTicks(3000000000ull);
+            if (updateUrl()) {
+                dropListen("the network is back");
+                continue;
+            }
         }
         struct pollfd p = {g_listen, POLLIN, 0};
-        if (poll(&p, 1, 250) <= 0 || !(p.revents & POLLIN)) continue;
+        int pr = poll(&p, 1, 250);
+        if (pr < 0 || (pr > 0 && (p.revents & (POLLERR | POLLHUP | POLLNVAL)))) {
+            dropListen("it failed");
+            svcSleepThread(200000000ull);
+            continue;
+        }
+        if (pr == 0 || !(p.revents & POLLIN)) continue;
         int c = accept(g_listen, NULL, NULL);
-        if (c < 0) continue;
+        if (c < 0) {
+            if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED) {
+                dropListen("accept failed");
+                svcSleepThread(200000000ull);
+            }
+            continue;
+        }
         Job j = {.fd = c};
-        if (!readRequest(c, j.method, j.path, sizeof j.path, j.query, sizeof j.query)) {
+        if (!readRequest(&j)) {
             closeClient(c);
             continue;
         }
@@ -851,7 +1591,7 @@ static void serverMain(void *arg)
             if (room) continue;
             reply(c, 503, "application/json", "{\"error\":\"busy\"}", 16);
         } else {
-            serve(c, j.method, j.path, j.query);
+            serve(&j);
         }
         closeClient(c);
     }
@@ -872,7 +1612,7 @@ static void fetchMain(void *arg)
         g_job_head = (g_job_head + 1) % JOB_CAP;
         g_job_count--;
         mutexUnlock(&g_lock);
-        serve(j.fd, j.method, j.path, j.query);
+        serve(&j);
         closeClient(j.fd);
     }
 }
@@ -884,6 +1624,8 @@ void remoteInit(void)
     mutexInit(&g_lock);
     mutexInit(&g_cache_lock);
     condvarInit(&g_job_cv);
+    partyLoad();  // (each time: the app and the plugin take turns, and share it)
+    picksLoad();
     FILE *f = g_page ? NULL : fopen("romfs:/remote.html", "rb");
     if (f) {
         fseek(f, 0, SEEK_END);
@@ -934,4 +1676,7 @@ void remoteExit(void)
     for (int i = 0; i < CACHE_CAP; i++) itemListFree(&g_cache[i].list), g_cache[i].key[0] = 0;
     free(g_page);
     g_page = NULL;
+    free(g_picks);
+    g_picks = NULL;
+    g_pick_count = 0;
 }

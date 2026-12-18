@@ -25,6 +25,7 @@ static LinkRet g_ret;
 // What the plugin last told us.
 static PlayerStatus g_st;
 static u64 g_st_tick;
+static unsigned g_q_seq;
 static Item *g_q;  // the user's queue, then what's next from the list
 static int g_nu, g_nc;
 #define SAMPLES_MAX 4096
@@ -99,6 +100,7 @@ static void readerMain(void *arg)
             mutexLock(&g_lock);
             free(g_q);
             g_q = q, g_nu = (int)nu, g_nc = (int)nc;
+            g_q_seq++;
             mutexUnlock(&g_lock);
         } else if (h.op == LK_SAMPLES && h.len >= 8) {
             int32_t rate, n;
@@ -184,6 +186,29 @@ void linkClose(void)
     LOG("link: closed; the background player carries on");
 }
 
+// Each frame, when the app started linked: a link lost to sleep is made again. The plugin
+// kept the queue and the music; it only lost sight of us.
+void linkTick(void)
+{
+    static u64 seen, seen_at, next_try;
+    u64 now = armGetSystemTick();
+    if (g_on) {  // frames come ~30 times a second: silence means a dead socket
+        if (g_st_tick != seen || !seen_at) seen = g_st_tick, seen_at = now;
+        else if (armTicksToNs(now - seen_at) > 8000000000ULL) {
+            LOG("link: silent for 8 s");
+            seen_at = 0;
+            shutdown(g_fd, SHUT_RDWR);  // the reader ends, and we link again below
+            lost("silent");
+        }
+        return;
+    }
+    if (now < next_try) return;
+    next_try = now + armNsToTicks(1500000000ULL);
+    linkClose();  // the old socket and reader
+    if (linkConnect()) LOG("link: back");
+    seen_at = 0;
+}
+
 int linkCall(const LinkCall *c0, const Item *items, Item *ret_item)
 {
     if (!g_on) return 0;
@@ -226,6 +251,8 @@ void linkStatus(PlayerStatus *out)
         if (out->duration > 0 && out->position > out->duration) out->position = out->duration;
     }
 }
+
+unsigned linkQueueSeq(void) { return g_q_seq; }
 
 int linkQueueItems(int section, int offset, Item *out, int max)
 {

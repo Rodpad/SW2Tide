@@ -210,6 +210,9 @@ nav{position:relative;z-index:25}
 #acct-pic{width:24px;height:24px;border-radius:7px;flex:none;background:#ffffff1a center/cover;display:flex;align-items:center;justify-content:center;font-style:normal;font-size:12px;font-weight:700;color:var(--dim)}
 #sheet .it .av{width:26px;height:26px;border-radius:50%;flex:none;background:#ffffff1a center/cover}
 #acct-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+/* party mode seen by its admin: the page is the full one, so this says that it's on (Luke) */
+#acct.padm #acct-name{line-height:1.15;text-align:left}
+#acct.padm #acct-name::after{content:"Party admin";display:block;font-size:10px;line-height:1.1;color:var(--acc)}
 @media (hover:hover){#acct:hover{background:#ffffff24}}
 #signin{display:none;margin:0 16px 8px;padding:10px 14px;border-radius:12px;background:var(--panel);font-size:14px}
 #signin.on{display:block}
@@ -217,6 +220,28 @@ nav{position:relative;z-index:25}
 #sheet .login{padding:6px 20px 14px;font-size:14px;line-height:1.5}
 #sheet .login .code{font-size:26px;font-weight:800;letter-spacing:.12em;margin:6px 0;color:var(--acc)}
 #sheet .login a.btn{display:inline-block;margin:6px 0;padding:10px 16px;border-radius:20px;background:var(--acc);color:#fff;text-decoration:none;font-weight:600}
+/* party mode: what a guest can't use is gone (the Switch refuses it too) */
+body.guest :is(#m-prev,#m-play,#m-next,#full .ctl,#f-vnote,#f-like,#nav [data-tab=lib],#pa,#sa,#ar,#lk,#qc,#signin){display:none}
+body.guest .seek input{pointer-events:none}
+body.guest .seek input::-webkit-slider-thumb{opacity:0}
+body.guest .seek input::-moz-range-thumb{opacity:0}
+body.guest .seek{padding-bottom:28px}
+#acct-pic svg{width:15px;height:15px}
+#sheet form.login input{display:block;width:100%;height:44px;border-radius:12px;border:0;background:var(--panel2);color:var(--text);padding:0 14px;outline:none;font-size:16px;margin:4px 0 12px}
+#sheet form.login .err{color:var(--red);min-height:21px}
+#sheet form.login .btn{width:100%}
+#sheet form.login .lim{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 0}
+#sheet form.login .lim label{display:flex;align-items:center;gap:10px;width:100%;font-weight:600;font-size:15px}
+#sheet form.login .lim input[type=checkbox]{width:22px;height:22px;margin:0;accent-color:var(--acc)}
+#sheet form.login .lim input[type=number],#sheet form.login .lim select{display:block;width:56px;height:40px;margin:0;border-radius:10px;border:0;background:var(--panel2);color:var(--text);padding:0 10px;font-size:16px;font-family:inherit;outline:none}
+#sheet form.login .lim select{width:auto}
+#sheet form.login .lim.off :is(input[type=number],select,span){opacity:.4}
+#sheet .hd.say .s{font-size:14px;line-height:1.45;margin-top:4px}
+.mine{color:var(--acc);font-size:13px;margin-top:2px}
+.mine.over{color:var(--dim)}
+.left b{color:var(--text);font-weight:600}
+.left button{color:var(--acc);font-size:13px}
+.left{color:var(--dim);font-size:13px;padding:14px 16px 0;line-height:1.5}
 /* hover highlights on everything that can be clicked (Luke) */
 /* press feedback on everything tappable (Luke): a quick shrink and a light wash */
 button,a,.row,.card,.chip,.btn,[data-a],[data-i],#mini,#acct,#signin{transition:background-color .12s,color .12s}
@@ -334,6 +359,7 @@ const I={
  player:'<svg viewBox="0 0 24 24"><path d="M4 4h16v12H4zm2 2v8h12V6zM8 18h8v2H8z"/></svg>',
  lyrics:'<svg viewBox="0 0 24 24"><path d="M3 5h12v2H3zm0 4h12v2H3zm0 4h8v2H3zm15-8h3v2h-2v9.5a2.5 2.5 0 1 1-2-2.45V5z"/></svg>',
  vis:'<svg viewBox="0 0 24 24"><path d="M3 10h2v4H3zm4-4h2v12H7zm4-3h2v18h-2zm4 5h2v8h-2zm4 3h2v2h-2z"/></svg>',
+ lock:'<svg viewBox="0 0 24 24"><path d="M12 2a5 5 0 0 0-5 5v3H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8a2 2 0 0 0-2-2h-1V7a5 5 0 0 0-5-5zm-3 8V7a3 3 0 0 1 6 0v3z"/></svg>',
  close:'<svg viewBox="0 0 24 24"><path d="M19 6.4 17.6 5 12 10.6 6.4 5 5 6.4 10.6 12 5 17.6 6.4 19l5.6-5.6 5.6 5.6 1.4-1.4-5.6-5.6z"/></svg>',
  shufAll:'<svg viewBox="0 0 24 24"><path d="M10.6 9.2 5.4 4 4 5.4l5.2 5.2zM14.5 4l2 2L4 18.6 5.4 20 18 7.5l2 2V4zm.3 9.4-1.4 1.4 3.1 3.1-2 2.1H20v-5.5l-2 2z"/></svg>'
 };
@@ -351,6 +377,9 @@ async function api(path,params,post){
 async function cmd(op,p){const j=await api("cmd",Object.assign({op},p||{}),true);if(j.error)toast(j.error);setTimeout(poll,250);return j}
 
 /* ---------- state ---------- */
+// Party mode: a guest looks for music and adds single songs to the queue; a party admin has it all.
+const guest=()=>!!S.guest;
+const adds=it=>!guest()||it.k==="track"||it.k==="album";  // what still has a menu
 let S={},posAt=0,posBase=0,seeking=false,lastTrack="";
 const held={};
 function hold(k,v){S[k]=v;held[k]={v,until:performance.now()+2500};return v}
@@ -394,8 +423,7 @@ function render(){
     setH("#f-like",t.fav?I.heart:I.heartO);$("#f-like").style.color=t.fav?"var(--acc)":"var(--dim)";
     if(lastTrack!==t.id){
       lastTrack=t.id;
-      const a=t.art?"url('"+t.art+"')":"",b=S.art_big?"url('"+S.art_big+"')":a;
-      $("#m-art").style.backgroundImage=a;$("#f-art").style.backgroundImage=b;drawBackdrop(S.art_big||t.art);
+      nowArt($("#m-art"),t.art);nowArt($("#f-art"),S.art_big||t.art);drawBackdrop(S.art_big||t.art);
     }
   }else{$("#f-t").textContent="Nothing playing";$("#f-s").textContent="";lastTrack=""}
   $("#f-q").textContent=S.state==="error"?(S.error||"Playback error"):"";  // no quality info (Luke)
@@ -416,7 +444,7 @@ function render(){
   $("#f-vsrow").style.display=onVis&&S.vis_names&&S.vis===S.vis_names.length-1?"":"none";
   if(document.activeElement!==$("#f-vsm"))$("#f-vsm").value=String(S.vis_shuf_min??5);
   tick();
-  if(tab==="queue"&&stack.length===1)qRefreshSoon();
+  if(tab==="queue"&&stack.length===1&&qVersion()!==qSeen)loadQueue(true);
 }
 function tick(){
   const p=curPos(),d=S.dur||0;
@@ -459,13 +487,16 @@ $("#f-t").onclick=()=>{const t=S.track;if(!t||!t.alid)return;const id=String(t.i
   let n=0;const find=setInterval(()=>{const r=document.querySelector('#main [data-tid="'+CSS.escape(id)+'"]');
     if(r){r.scrollIntoView({block:"center"});clearInterval(find)}else if(++n>40)clearInterval(find)},150)};
 $("#full").addEventListener("click",e=>{
-  const a=e.target.closest("a");if(!a||!S.track)return;e.preventDefault();openFull(false);
-  if(a.id==="f-artist")openList({src:"artist",id:S.track.aid,name:S.track.a.split(",")[0]},{k:"artist"});
+  const a=e.target.closest("a");if(!a||!S.track)return;e.preventDefault();
+  if(a.id==="f-artist"){goArtist("track",S.track.id,S.track.aid,S.track.a);return}
+  openFull(false);
   if(a.id==="f-album")openList({src:"album",id:S.track.alid,name:S.track.al},{k:"album",t:S.track.al,s:S.track.a,art:S.track.art});
 });
 function openFull(on){const was=$("#full").classList.contains("on");$("#full").classList.toggle("on",on);if(on){poll();if(!was)pushLevel("full")}}
 
 /* ---------- navigation ---------- */
+// where the page opens, and where back ends up: guests start on Queue (Luke)
+const first=()=>guest()?"queue":"home";
 let tab="home",stack=[],libKind="playlists",homeTab=0,searchQ="",searchT=0;
 const main=$("#main");
 $("#nav").onclick=e=>{const b=e.target.closest("button");if(!b)return;
@@ -473,7 +504,7 @@ $("#nav").onclick=e=>{const b=e.target.closest("button");if(!b)return;
   if($("#full").classList.contains("on")){openFull(false);if(b.dataset.tab===tab)return}  // its history entry is reused (pushLevel)
   if(b.dataset.tab===tab&&stack.length>1){stack=[stack[0]];show();return}
   setTab(b.dataset.tab)};
-function setTab(t,noHist){if(!noHist&&t!==tab&&t!=="home")pushLevel("tab");tab=t;document.querySelectorAll("#nav button").forEach(b=>b.classList.toggle("on",b.dataset.tab===t));
+function setTab(t,noHist){if(!noHist&&t!==tab&&t!==first())pushLevel("tab");tab=t;document.querySelectorAll("#nav button").forEach(b=>b.classList.toggle("on",b.dataset.tab===t));
   stack=[{root:t}];show()}
 $("#back").onclick=()=>closeLevel("list",()=>{if(stack.length>1){stack.pop();show()}});
 function show(){
@@ -500,8 +531,8 @@ function rowHtml(it,i,num){
   const right=it.k==="track"&&it.d?'<span class="s" style="flex:none">'+fmt(it.d)+'</span>':"";
   return '<div class="row'+(it.na?" na":"")+'" data-i="'+i+'"'+(it.k==="track"?' data-tid="'+esc(it.id)+'"':"")+'>'+
     (num?'<span class="num">'+num+'</span>':art)+
-    '<div class="txt"><div class="t">'+esc(it.t)+'</div><div class="s">'+sub(it)+'</div></div>'+right+
-    (it.k!=="menu"?'<button class="more" data-more="'+i+'">'+I.more+'</button>':"")+'</div>';
+    '<div class="txt"><div class="t">'+esc(it.t)+'</div><div class="s">'+sub(it)+'</div>'+(it.by?'<div class="mine">Queued by '+esc(it.by)+'</div>':"")+'</div>'+right+
+    (it.k!=="menu"&&adds(it)?'<button class="more" data-more="'+i+'">'+I.more+'</button>':"")+'</div>';
 }
 // Artwork: tried at other sizes when one is missing (TIDAL answers 403 for sizes an image lacks;
 // promotion banners only come as 1100x800). Elements carry data-art; loadArts() fills them in.
@@ -515,10 +546,44 @@ function loadArts(root){
     const m=u.match(/\/(\d+x\d+)\.jpg$/);
     const list=m?[u].concat(ART_SIZES.filter(z=>z!==m[1]).map(z=>u.replace(/\d+x\d+\.jpg$/,z+".jpg"))):[u];
     let k=0;const img=new Image();
-    img.onload=()=>{artOk.set(u,list[k]);el.style.backgroundImage="url('"+list[k]+"')"};
+    img.onload=()=>{artOk.set(u,list[k]);artIn(el,"url('"+list[k]+"')")};
     img.onerror=()=>{if(++k<list.length)img.src=list[k]};
     img.src=list[0];
   });
+}
+/* ---------- loading in: Zoom, as the app (ANIM_ZOOM in gfx.c, the times in main.c; Luke) ---------- */
+const calm=matchMedia("(prefers-reduced-motion: reduce)");
+const ZOOM=[{opacity:0,transform:"scale(.72)"},{opacity:1,transform:"scale(1)"}],ZOOM_MS=420,ZOOM_STEP=35,ZOOM_EASE="cubic-bezier(.215,.61,.355,1)";
+// a new list's rows and cards, one after another; only those on screen
+function zoomIn(root){
+  if(calm.matches||!root.animate)return;
+  const v=main.getBoundingClientRect(),els=[];
+  for(const el of root.querySelectorAll(".row,.card")){
+    const r=el.getBoundingClientRect();
+    if(r.top>v.bottom)break;
+    if(r.bottom>v.top&&r.left<v.right&&r.right>v.left)els.push(el);
+  }
+  els.forEach((el,k)=>el.animate(ZOOM,{duration:ZOOM_MS,delay:Math.min(k,12)*ZOOM_STEP,easing:ZOOM_EASE,fill:"backwards"}));
+}
+// a cover that has just been fetched, over its empty tile
+function artIn(el,bg){
+  const r=el.getBoundingClientRect(),put=()=>{el.style.backgroundImage=bg};
+  if(calm.matches||!el.animate||!r.width||r.bottom<0||r.top>innerHeight){put();return}
+  if(getComputedStyle(el).position==="static")el.style.position="relative";
+  const i=document.createElement("i");
+  i.style.cssText="position:absolute;inset:0;border-radius:inherit;background:center/cover no-repeat;pointer-events:none";
+  i.style.backgroundImage=bg;el.appendChild(i);
+  const a=i.animate(ZOOM,{duration:ZOOM_MS,easing:ZOOM_EASE});
+  a.onfinish=a.oncancel=()=>{if(i.isConnected&&el.lastElementChild===i)put();i.remove()};
+}
+// the playing track's cover, in the bar and the full player
+function nowArt(el,u){
+  el.dataset.now=u||"";el.querySelectorAll("i").forEach(i=>i.remove());
+  if(!u||artOk.has(u)){el.style.backgroundImage=u?"url('"+artOk.get(u)+"')":"";return}
+  el.style.backgroundImage="";
+  const img=new Image();
+  img.onload=()=>{artOk.set(u,u);if(el.dataset.now===u)artIn(el,"url('"+u+"')")};
+  img.src=u;
 }
 new MutationObserver(()=>loadArts()).observe(document.body,{childList:true,subtree:true});
 function cardHtml(it,i){
@@ -555,7 +620,8 @@ function wire(el,ctx){
 }
 function activate(it,ctx,i){
   if(it.k==="track"){if(it.na){toast("This track isn't available to stream");return}
-    playFrom(ctx.p,i);return}
+    if(guest())itemSheet(it,ctx,i);else playFrom(ctx.p,i);  // guests pick: play next or add to queue
+    return}
   if(it.k==="menu"){
     if(ctx.p.src==="artist")openList({src:"top",id:it.id,name:"Top tracks"},{k:"top"});
     else openList({src:"page",id:it.id,name:it.t},{k:"page",t:it.t});
@@ -567,8 +633,89 @@ async function playFrom(p,i,shuffle){
   if(j.error)toast(j.error);else setTimeout(poll,300);
 }
 async function addTo(p,i,next,label){
+  if(guest()&&!myName()){nameSheet(()=>addTo(p,i,next,label));return}
   const j=await api("add",Object.assign({},p,{i,next:next?1:0}),true);
+  if(j.limits){
+    S.limits=j.limits;
+    const other=()=>addTo(p,i,!next,label);
+    if(j.out){limitSheet(next,null,other);return}
+    if(j.ok&&j.limits[next?"next":"add"].left===0){limitSheet(next,label);return}
+  }
   toast(j.error||((next?"Playing next: ":"Added to queue: ")+label));
+}
+
+/* ---------- who this guest is (party mode) ---------- */
+// Two cookies: a number this browser makes up (their songs and limits go by it) and the name they
+// give. Both go 12 hours after they were last used (Luke), so they are renewed while the page is open.
+const cookieOf=k=>(document.cookie.match("(?:^|; )"+k+"=([^;]*)")||[])[1]||"";
+const keepCookie=(k,v)=>{document.cookie=k+"="+v+"; path=/; max-age=43200; SameSite=Strict"};
+const myName=()=>{try{return decodeURIComponent(cookieOf("sw2name"))}catch(e){return ""}};
+function keepMe(){
+  const id=cookieOf("sw2guest"),nm=cookieOf("sw2name");
+  keepCookie("sw2guest",/^[0-9a-f]{32}$/.test(id)?id:[...crypto.getRandomValues(new Uint8Array(16))].map(x=>x.toString(16).padStart(2,"0")).join(""));
+  if(nm)keepCookie("sw2name",nm);
+  if(cookieOf("sw2view"))keepCookie("sw2view","guest");
+}
+// An admin can look at it, and queue, as a guest; going back needs no password (Luke)
+function guestView(on){
+  document.cookie="sw2view="+(on?"guest; path=/; max-age=43200; SameSite=Strict":"; path=/; max-age=0; SameSite=Strict");
+  return poll();
+}
+const toAdmin=()=>{
+  if(!S.admin){partySheet();return}
+  if($("#sheet").classList.contains("on"))closeLevel("sheet",closeSheet);
+  guestView(false).then(()=>{if(!guest())toast("Back to party admin")});
+};
+function askName(){if(guest()&&!myName()&&!$("#sheet").classList.contains("on"))nameSheet()}
+// then: what they were doing when it was asked for
+function nameSheet(then){
+  const s=$("#sheet"),had=myName();
+  s.innerHTML='<div class="hd"><div><div class="t">'+(had?"Change your name":"What\'s your name?")+'</div><div class="s">A name or nickname, so the host can see who queued what.</div></div></div>'+
+    '<form class="login"><input type="text" id="nm" placeholder="Name or nickname" maxlength="24" autocomplete="nickname" enterkeyhint="done"><div class="err" id="nm-err"></div><button class="btn pri">Save</button>'+
+    (S.party_pw&&!had?'<button type="button" class="btn" id="nm-adm" style="margin-top:10px">I\'m the party admin</button>':"")+'</form>';
+  s.onclick=null;
+  $("#nm").value=had;
+  const adm=$("#nm-adm");if(adm)adm.onclick=toAdmin;
+  s.querySelector("form").onsubmit=async e=>{
+    e.preventDefault();
+    const v=$("#nm").value.replace(/\s+/g," ").trim();
+    if(!v){$("#nm-err").textContent="Enter a name or nickname";return}
+    keepMe();keepCookie("sw2name",encodeURIComponent(v));
+    const j=await api("party/name",null,true).catch(()=>({error:"Can't reach the Switch"}));
+    if(j.error){$("#nm-err").textContent=j.error;return}
+    $("#nm").blur();closeLevel("sheet",closeSheet);
+    if(then)then();else toast("Hi "+v);
+    if(tab==="home"&&stack.length===1)loadMine();
+  };
+  if(!s.classList.contains("on"))pushLevel("sheet");
+  s.classList.add("on");$("#shade").classList.add("on");
+  setTimeout(()=>$("#nm")&&$("#nm").focus(),50);
+}
+/* ---------- guests' limits (party mode) ---------- */
+function inTime(s){
+  if(s<60)return "in under a minute";
+  const m=Math.ceil(s/60),h=Math.floor(m/60);
+  return "in "+(h?h+" hr"+(m%60?" "+(m%60)+" min":""):m+" min");
+}
+const clockAt=s=>new Date(Date.now()+s*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});
+const whenTxt=s=>inTime(s)+" ("+clockAt(s)+")";
+const limitOf=next=>(S.limits||{})[next?"next":"add"]||{left:-1,wait:0};
+// what's left, after a menu choice: "Play next · 1 left"
+function leftTxt(next){const l=limitOf(next);return !l.on?"":l.left>0?" · "+l.left+" left":" · again "+inTime(l.wait)}
+// They have just used their last one (label: the song), or tried with none left: when they can
+// again, and what they can do instead (Luke)
+function limitSheet(next,label,other){
+  const mine=limitOf(next),alt=limitOf(!next),can=alt.left!==0;
+  const what=n=>n?"play a song next":"add a song to the queue";
+  const t=label?(next?"That was your last Play next for now":"That was your last Add to queue for now"):(next?"You're out of Play next for now":"You're out of Add to queue for now");
+  const s=(label?(next?"Playing next: ":"Added to queue: ")+label+". ":"")+"You can "+what(next)+" again "+whenTxt(mine.wait)+". "+
+    (can?(label?"Until then, you can still ":"You can ")+what(!next)+(label?"":" instead")+(alt.left>0?" ("+alt.left+" left).":"."):"You can "+what(!next)+" "+whenTxt(alt.wait)+".");
+  const acts=[];
+  if(other&&can)acts.push([next?I.qadd:I.qnext,next?"Add to queue instead":"Play next instead",other]);
+  acts.push([I.close,"OK",()=>{}]);
+  $("#toast").classList.remove("on");  // (one from the song before would cover this)
+  sheet({t,s},acts);
+  $("#sheet .hd").classList.add("say");
 }
 
 /* ---------- action sheet ---------- */
@@ -584,15 +731,36 @@ function sheet(head,actions){
   if(!s.classList.contains("on"))pushLevel("sheet");
   s.classList.add("on");$("#shade").classList.add("on");
 }
+// Opens an item's artist; with more than one, asks which first (Luke). The names alone can't say:
+// "Tyler, The Creator" is one artist, so anything with a comma is looked up.
+async function goArtist(kind,id,aid,names){
+  const open=a=>{if($("#full").classList.contains("on"))openFull(false);openList({src:"artist",id:a.id,name:a.t},{k:"artist"})};
+  const first={id:aid,t:(names||"").split(", ")[0]};
+  if(!(names||"").includes(", ")||!id){open(first);return}
+  const j=await api("artists",{k:kind,id}).catch(()=>({})),l=(j&&j.artists)||[];
+  if(l.length<2){open(l[0]||first);return}
+  sheet({t:"Go to artist",s:"Pick an artist"},l.map(a=>[a.art?'<i class="av" style="background-image:url(&quot;'+esc(a.art)+'&quot;)"></i>':I.artist,a.t,()=>open(a)]));
+}
 function itemSheet(it,ctx,i,playing){
   const acts=[];
   const p=ctx&&ctx.p;
+  if(guest()){
+    if(it.k==="track"&&p&&!it.na){
+      acts.push([I.qnext,"Play next"+leftTxt(true),()=>addTo(p,i,true,it.t)]);
+      acts.push([I.qadd,"Add to queue"+leftTxt(false),()=>addTo(p,i,false,it.t)]);
+    }
+    if(it.k==="track"&&it.alid)acts.push([I.album,"Go to album",()=>{openFull(false);openList({src:"album",id:it.alid,name:it.al},{k:"album",t:it.al,s:it.a,art:it.art})}]);
+    if(it.aid)acts.push([I.artist,"Go to artist",()=>goArtist(it.k,it.id,it.aid,it.a)]);
+    sheet({t:it.t,s:it.k==="track"?it.a:sub(it).replace(/<[^>]*>/g,""),art:it.art},acts);
+    return;
+  }
   if(it.k==="track"){
     if(p){acts.push([I.qnext,"Play next",()=>addTo(p,i,true,it.t)]);acts.push([I.qadd,"Add to queue",()=>addTo(p,i,false,it.t)])}
     acts.push([I.radio,"Track radio",async()=>{const j=await api("radio",{track:it.id,name:it.t},true);toast(j.error||"Playing "+it.t+" radio");setTimeout(poll,400)}]);
     if(it.alid)acts.push([I.album,"Go to album",()=>{openFull(false);openList({src:"album",id:it.alid,name:it.al},{k:"album",t:it.al,s:it.a,art:it.art})}]);
-    if(it.aid)acts.push([I.artist,"Go to artist",()=>{openFull(false);openList({src:"artist",id:it.aid,name:(it.a||"").split(",")[0]},{k:"artist"})}]);
+    if(it.aid)acts.push([I.artist,"Go to artist",()=>goArtist("track",it.id,it.aid,it.a)]);
   }else if(p){
+    if(it.k==="album"&&it.aid)acts.push([I.artist,"Go to artist",()=>goArtist("album",it.id,it.aid,it.a)]);
     acts.push([I.play,"Play",()=>playFrom(p,i,0)]);
     acts.push([I.shufAll,"Shuffle",()=>playFrom(p,i,1)]);
     acts.push([I.qnext,"Play next",()=>addTo(p,i,true,it.t)]);
@@ -609,20 +777,75 @@ async function loadInto(p,opts,headHtml,after){
   const top=stack[stack.length-1];
   const j=await api("list",Object.assign({},p,{n:500}));
   if(stack[stack.length-1]!==top)return;
-  if(j.error&&!(j.items||[]).length){main.innerHTML=(headHtml||"")+'<div class="empty">'+esc(j.error)+'</div>';return}
+  if(j.error&&!(j.items||[]).length){main.innerHTML=(headHtml?headHtml([],j):"")+'<div class="empty">'+esc(j.error)+'</div>';if(after)after({p,items:[]});return}
   let items=j.items||[];
   if(opts.sort)items=opts.sort(items);
   const ctx={p,items};
   main.innerHTML=(headHtml?headHtml(items,j):"")+(items.length?'<div id="lst">'+rowsHtml(items,opts)+'</div>':'<div class="empty">Nothing here yet</div>');
   const l=$("#lst");if(l)wire(l,ctx);
   if(j.count>items.length&&l){const more=document.createElement("button");more.className="btn";more.style.margin="12px auto";more.textContent="Load more ("+(j.count-items.length)+")";
-    more.onclick=async()=>{more.textContent="Loading…";const k=await api("list",Object.assign({},p,{off:items.length,n:500}));items.push(...(k.items||[]));l.innerHTML=rowsHtml(items,opts);if(items.length<j.count){more.textContent="Load more ("+(j.count-items.length)+")";l.after(more)}else more.remove()};
+    more.onclick=async()=>{more.disabled=true;more.style.opacity=.5;const k=await api("list",Object.assign({},p,{off:items.length,n:500}));items.push(...(k.items||[]));l.innerHTML=rowsHtml(items,opts);if(items.length<j.count){more.disabled=false;more.style.opacity="";more.textContent="Load more ("+(j.count-items.length)+")";l.after(more)}else more.remove()};
     l.after(more)}
   if(after)after(ctx);
   tick();
   main.scrollTop=top.scroll||0;
+  const what=qs(p);
+  if(top.shown!==what){top.shown=what;zoomIn(main)}  // not again on the way back to it
 }
+// A guest's Home: the songs they queued, when each plays, and under them those that have (Luke)
+let mineLast="";
+function etaLine(x,running){
+  if(!x.pos)return "In the queue";
+  const at=x.pos===1?"Next":"#"+x.pos+" in queue";
+  return at+(x.eta<0?" · this song is on repeat":!running?" · "+inTime(x.eta)+" once the music plays":x.eta<60?" · "+inTime(x.eta):" · "+inTime(x.eta)+" ("+clockAt(x.eta)+")");
+}
+// The same line under their own songs in the Queue tab (Luke looked for it there)
+function mineInQueue(j){
+  if(!j||!j.items||!guest()||tab!=="queue"||stack.length!==1)return;
+  const want=new Map();
+  for(const x of j.items)if(x.state==="waiting"&&x.pos)want.set(x.pos-1,x);
+  main.querySelectorAll('.row[data-s="0"]').forEach(r=>{
+    const x=want.get(+r.dataset.i),t=x&&r.dataset.tid===x.id?"Your song · "+etaLine(x,j.running).replace(/^(Next|#\d+ in queue) · /,""):"";
+    let e=r.querySelector(".mine");
+    if(!t){if(e)e.remove();return}
+    if(!e){e=document.createElement("div");e.className="mine";r.querySelector(".txt").appendChild(e)}
+    if(e.textContent!==t)e.textContent=t;
+  });
+}
+setInterval(()=>{if(!document.hidden&&guest()&&tab==="queue"&&stack.length===1)api("party/mine").then(mineInQueue).catch(()=>{})},3000);
+function showMine(){$("#title").textContent="Home";mineLast="";spinner();loadMine()}
+async function loadMine(){
+  const j=await api("party/mine").catch(()=>null);
+  if(!j||!j.items||!guest()||tab!=="home"||stack.length!==1)return;
+  const row=(it,i,line,over)=>rowHtml(it,i).replace(/(<div class="s">(?:(?!<\/div>).)*<\/div>)(<\/div>)/,(m,a,b)=>a+'<div class="mine'+(over?" over":"")+'">'+esc(line)+'</div>'+b);
+  const on=j.items.filter(x=>x.state==="playing"),wait=j.items.filter(x=>x.state==="waiting").sort((a,b)=>(a.pos||1e9)-(b.pos||1e9));
+  const over=j.items.filter(x=>x.ago!==undefined).sort((a,b)=>a.ago-b.ago),all=[...on,...wait,...over];
+  const line=x=>{
+    if(x.state==="playing")return j.running?"Playing now":"Playing now (paused)";
+    if(x.state==="waiting")return etaLine(x,j.running);
+    return (x.state==="played"?"Played at ":x.state==="skipped"?"Skipped at ":"Removed at ")+clockAt(-x.ago);
+  };
+  const lims=[[true,"Play next"],[false,"Add to queue"]].filter(([n])=>limitOf(n).on).map(([n,t])=>{const l=limitOf(n);return t+": "+(l.left>0?l.left+" left":"again "+inTime(l.wait))});
+  let h='<div class="left">'+(myName()?'Queueing as <b>'+esc(myName())+'</b> · ':"")+'<button id="rename">'+(myName()?"Change":"Add your name")+'</button>'+(lims.length?'<br>'+lims.map(esc).join(" · "):"")+'</div>';
+  h+='<div class="qhead"><b>Your songs</b></div>';
+  h+=on.length+wait.length?[...on,...wait].map((x,i)=>row(x,i,line(x))).join(""):'<div class="empty">Songs you queue show up here<br><button class="btn" id="find" style="margin:14px auto 0">Find a song</button></div>';
+  if(over.length)h+='<div class="qhead"><b>Already played</b></div>'+over.map((x,i)=>row(x,on.length+wait.length+i,line(x),true)).join("");
+  if(h===mineLast)return;
+  const fresh=!mineLast;
+  mineLast=h;
+  const keep=main.scrollTop;
+  main.innerHTML=h;main.scrollTop=keep;
+  if(fresh)zoomIn(main);
+  main.onclick=e=>{
+    if(e.target.closest("#find")){setTab("search");return}
+    if(e.target.closest("#rename")){nameSheet();return}
+    const r=e.target.closest("[data-i]");if(r)itemSheet(all[+r.dataset.i],null,-1);
+  };
+  tick();
+}
+setInterval(()=>{if(!document.hidden&&guest()&&tab==="home"&&stack.length===1)loadMine()},3000);
 function showHome(){
+  if(guest()){showMine();return}
   $("#title").textContent="Home";
   const p={src:["home0","home1","recent"][homeTab]};
   loadInto(p,{shelves:true},()=>'<div class="seg">'+["For you","Explore","Recently played"].map((n,i)=>'<button class="chip'+(homeTab===i?" on":"")+'" data-h="'+i+'">'+n+'</button>').join("")+'</div>',
@@ -687,7 +910,7 @@ function showSearch(){
       if(searchT===0)h+='<div class="sec">'+names[k]+'</div>';
       rows.forEach(([it,i])=>h+=rowHtml(it,i));
     });
-    res.innerHTML=h;wire(res,{p,items});tick();
+    res.innerHTML=h;wire(res,{p,items});tick();zoomIn(res);
   };
   q.oninput=()=>{clearTimeout(tmr);tmr=setTimeout(run,450)};
   q.onkeydown=e=>{if(e.key==="Enter"){clearTimeout(tmr);q.blur();run()}};
@@ -715,7 +938,7 @@ function showList(top){
     if(container&&tracks)parts.push(total+(total===1?" track":" tracks"),dur?fmtLength(dur):"");
     // an album's artist opens the artist's page (Luke)
     const isAlb=it.k==="album"||p.src==="album",aid=it.aid||t0.aid;
-    const s=parts.map((x,i)=>!x?"":isAlb&&i===0&&aid?'<a class="go" data-goartist="'+esc(aid)+'" data-name="'+esc(x)+'">'+esc(x)+'</a>':esc(x)).filter(Boolean).join(" · ");
+    const s=parts.map((x,i)=>!x?"":isAlb&&i===0&&aid?'<a class="go" data-goartist="'+esc(aid)+'" data-alb="'+esc(it.alid||p.id||"")+'" data-name="'+esc(x)+'">'+esc(x)+'</a>':esc(x)).filter(Boolean).join(" · ");
     const likeable=["album","playlist","artist"].includes(it.k)&&it.id;
     return '<div class="hero"><div class="art'+(isArtist?" round":"")+'"'+artAttr(art)+'></div><div class="info"><div class="t">'+esc(it.t||p.name)+'</div><div class="s">'+s+'</div></div></div>'+
       (tracks&&!isArtist||isArtist?'<div class="btns"><button class="btn pri" id="pa">'+I.play+'Play</button><button class="btn" id="sa">'+I.shufAll+'Shuffle</button>'+
@@ -736,13 +959,17 @@ function showList(top){
 }
 
 /* ---------- queue ---------- */
-let qTimer,qBusy=false,qDrag=null,qSwallow=false;
-function qRefreshSoon(){clearTimeout(qTimer);qTimer=setTimeout(()=>{if(tab==="queue"&&stack.length===1)loadQueue(true)},2500)}
-function showQueue(){$("#title").textContent="Queue";spinner();loadQueue(false)}
+let qBusy=false,qDrag=null,qSwallow=false;
+// The queue is fetched again when the Switch says it changed (qv, in every state answer), or every
+// 3 s if it doesn't say. (It used to wait 2.5 s from each state answer, and those come every second.)
+let qSeen=null,qHtml="";
+const qVersion=()=>S.qv!==undefined?S.qv+"|"+(S.track?S.track.id:""):Math.floor(performance.now()/3000);
+function showQueue(){$("#title").textContent="Queue";qHtml="";spinner();loadQueue(false)}
 async function loadQueue(quiet){
   if(qBusy||qDrag)return;qBusy=true;
-  const j=await api("queue").catch(()=>null);qBusy=false;
-  if(!j||tab!=="queue"||stack.length!==1)return;
+  const v=qVersion(),[j,mine]=await Promise.all([api("queue").catch(()=>null),guest()?api("party/mine").catch(()=>null):null]);qBusy=false;
+  if(!j||j.error||qDrag||tab!=="queue"||stack.length!==1)return;
+  qSeen=v;
   const keep=main.scrollTop;
   let h="";
   if(j.now)h+='<div class="qhead"><b>Now playing</b></div>'+rowHtml(Object.assign({},j.now),-1).replace('data-i="-1"','data-now="1"');
@@ -755,8 +982,13 @@ async function loadQueue(quiet){
   h+=sec("Next in queue",j.user||[],0,j.user_total);
   h+=sec(j.context?"Next from: "+j.context:"Next up",j.next||[],1,j.next_total);
   if(!(j.user||[]).length&&!(j.next||[]).length)h+='<div class="empty">'+(j.now?"Nothing after this track":"The queue is empty")+'</div>';
+  if(quiet&&h===qHtml)return;  // nothing new to draw
+  const fresh=qHtml==="";
+  qHtml=h;
   main.innerHTML=h;
+  mineInQueue(mine);
   if(quiet)main.scrollTop=keep;
+  if(fresh)zoomIn(main);
   const lists=[j.user||[],j.next||[]];
   qDragSetup(lists);
   main.onclick=e=>{
@@ -765,7 +997,7 @@ async function loadQueue(quiet){
     if(e.target.closest("[data-now]")){openFull(true);return}
     const m=e.target.closest("[data-more]");
     if(m){e.stopPropagation();const s=+m.dataset.ms,i=+m.dataset.more;qSheet(lists[s][i],s,i,lists[s].length);return}
-    const r=e.target.closest("[data-s]");if(!r)return;
+    const r=e.target.closest("[data-s]");if(!r||guest())return;
     cmd("qjump",{s:r.dataset.s,i:r.dataset.i}).then(()=>setTimeout(()=>loadQueue(true),300));
   };
   tick();
@@ -776,7 +1008,7 @@ function qDragSetup(lists){
   const rowsOf=s=>[...main.querySelectorAll('.row[data-s="'+s+'"]')];
   const cancelHold=()=>{if(hold){clearTimeout(hold.t);hold=null}};
   main.onpointerdown=e=>{
-    if(e.button>0||e.target.closest("[data-more]"))return;
+    if(guest()||e.button>0||e.target.closest("[data-more]"))return;
     const r=e.target.closest(".row[data-s]");if(!r)return;
     if(e.pointerType==="mouse")e.preventDefault();  // no text selection while holding
     cancelHold();
@@ -821,7 +1053,7 @@ function qDragSetup(lists){
     main.classList.remove("qmoving");d.r.classList.remove("drag");
     const steps=d.to-d.i,dir=steps>0?1:-1;
     for(let k=0,i=d.i;k<Math.abs(steps);k++,i+=dir)await api("cmd",{op:"qmove",s:d.s,i,dir},true);
-    qDrag=null;loadQueue(true);
+    qDrag=null;qHtml=null;loadQueue(true);
   };
   main.onpointerup=end;main.onpointercancel=end;
   // while a row is held the page must not scroll, nor the phone open its text menu
@@ -830,6 +1062,7 @@ function qDragSetup(lists){
   main.oncontextmenu=e=>{if(hold||qDrag||e.target.closest(".row[data-s]"))e.preventDefault()};
 }
 function qSheet(it,s,i,n){
+  if(guest()){itemSheet(it,null,-1);return}
   const after=()=>setTimeout(()=>loadQueue(true),250);
   const acts=[[I.play,"Play now",()=>cmd("qjump",{s,i}).then(after)]];
   if(!(s===0&&i===0))acts.push([I.qnext,"Play next",()=>cmd("qnext",{s,i,id:it.id}).then(after)]);
@@ -837,7 +1070,7 @@ function qSheet(it,s,i,n){
   if(i<n-1)acts.push([I.down,"Move down",()=>cmd("qmove",{s,i,dir:1}).then(after)]);
   acts.push([I.del,"Remove from queue",()=>cmd("qremove",{s,i}).then(after)]);
   acts.push([I.radio,"Track radio",async()=>{const j=await api("radio",{track:it.id,name:it.t},true);toast(j.error||"Playing "+it.t+" radio");after()}]);
-  if(it.aid)acts.push([I.artist,"Go to artist",()=>openList({src:"artist",id:it.aid,name:(it.a||"").split(",")[0]},{k:"artist"})]);
+  if(it.aid)acts.push([I.artist,"Go to artist",()=>goArtist("track",it.id,it.aid,it.a)]);
   if(it.alid)acts.push([I.album,"Go to album",()=>openList({src:"album",id:it.alid,name:it.al},{k:"album",t:it.al,s:it.a,art:it.art})]);
   sheet({t:it.t,s:it.a,art:it.art},acts);
 }
@@ -853,7 +1086,7 @@ function live(l){
   if(l.t==="vis")return $("#vispop").classList.contains("on");
   if(l.t==="full")return $("#full").classList.contains("on");
   if(l.t==="list")return l.tab===tab&&stack.length===l.d;
-  if(l.t==="tab")return tab!=="home";
+  if(l.t==="tab")return tab!==first();
   return true;  // guard
 }
 function pushLevel(t){
@@ -867,7 +1100,7 @@ function undo(l){
   else if(l.t==="vis")closeVisPop();
   else if(l.t==="full")$("#full").classList.remove("on");
   else if(l.t==="list"){stack.pop();show()}
-  else if(l.t==="tab")setTab("home",true);
+  else if(l.t==="tab")setTab(first(),true);
 }
 // An on-page back (arrow, chevron, shade): through history when it is the newest level, so the
 // entry goes too.
@@ -885,12 +1118,27 @@ addEventListener("click",()=>{if(!levels.length){levels.push({t:"guard"});histor
 // state.headless set: the Switch's screen views do nothing, and the account can be
 // managed here (sign in, switch user, sign out) through /api/x/.
 const renderApp=render;
+let wasGuest=null;
 render=function(){
   renderApp();
+  if(wasGuest!==guest()){
+    wasGuest=guest();
+    document.body.classList.toggle("guest",wasGuest);
+    if(wasGuest)setTimeout(askName);  // once the page is up
+    if(stack.length)setTab(wasGuest&&tab==="lib"?"queue":tab,true);  // the page again, with or without its controls
+  }
   const hl=!!S.headless;
   document.querySelectorAll("#f-views button").forEach(b=>b.classList.toggle("na",hl&&b.dataset.view!=="close"));
   $("#f-vnote").classList.toggle("on",hl);
   $("#f-sw").classList.toggle("locked",hl);
+  $("#acct").classList.toggle("padm",!!S.party&&!guest());
+  if(guest()){
+    const pic=$("#acct-pic");
+    if(pic.dataset.u!=="lock"){pic.dataset.u="lock";pic.style.backgroundImage="";pic.innerHTML=I.lock}
+    const l=S.admin?"Back to admin":"Admin sign-in";
+    if($("#acct-name").textContent!==l)$("#acct-name").textContent=l;
+    return;
+  }
   const pic=$("#acct-pic"),nm=S.signed_in?(S.user||"Signed in"):"Sign in";
   if($("#acct-name").textContent!==nm)$("#acct-name").textContent=nm;
   const url=S.signed_in&&S.user_pic?'url("'+S.user_pic+'")':"";
@@ -945,16 +1193,72 @@ async function switchUser(){
   acts.push([I.artist,"Add account",startLogin]);
   sheet({t:"Switch user",s:"Pick an account, or add another"},acts);
 }
+function partySheet(){
+  if(!S.party_pw){toast("No party admin password is set on the Switch");return}
+  const s=$("#sheet");
+  s.innerHTML='<div class="hd"><div><div class="t">Party admin</div><div class="s">Enter the password set on the Switch for full control.</div></div></div>'+
+    '<form class="login"><input type="password" id="pw" placeholder="Password" autocomplete="current-password" enterkeyhint="go"><div class="err" id="pw-err"></div><button class="btn pri">Unlock</button></form>';
+  s.onclick=null;
+  s.querySelector("form").onsubmit=async e=>{
+    e.preventDefault();
+    const pw=$("#pw").value;if(!pw)return;
+    const j=await fetch("/api/party/login",{method:"POST",cache:"no-store",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:"pw="+encodeURIComponent(pw)})
+      .then(r=>r.json()).catch(()=>({error:"Can't reach the Switch"}));
+    if(j.error){$("#pw-err").textContent=j.error;$("#pw").select();return}
+    $("#pw").blur();closeLevel("sheet",closeSheet);toast("You're a party admin");guestView(false);
+  };
+  if(!s.classList.contains("on"))pushLevel("sheet");
+  s.classList.add("on");$("#shade").classList.add("on");
+  setTimeout(()=>$("#pw").focus(),50);
+}
+// Admins: how many songs each guest can queue, and how often
+function limitsSheet(){
+  const s=$("#sheet"),L=S.limits||{};
+  const row=(k,name)=>{const l=L[k]||{on:false,n:1,mins:30},hr=l.mins%60===0;
+    return '<div class="lim'+(l.on?"":" off")+'" data-k="'+k+'"><label><input type="checkbox"'+(l.on?" checked":"")+'>Limit '+name+'</label>'+
+      '<input type="number" class="n" min="1" max="99" inputmode="numeric" aria-label="Songs" value="'+l.n+'"><span>songs every</span>'+
+      '<input type="number" class="m" min="1" max="720" inputmode="numeric" aria-label="Time" value="'+(hr?l.mins/60:l.mins)+'">'+
+      '<select aria-label="Unit"><option value="1">minutes</option><option value="60"'+(hr?" selected":"")+'>hours</option></select></div>'};
+  s.innerHTML='<div class="hd"><div><div class="t">Guest limits</div><div class="s">For each guest. Switched off, they can queue as many as they like.</div></div></div>'+
+    '<form class="login" novalidate>'+row("add","Add to queue")+row("next","Play next")+'<div class="err" id="lim-err"></div><button class="btn pri">Save</button></form>';
+  s.onclick=null;
+  s.querySelectorAll(".lim").forEach(d=>{
+    const c=d.querySelector("[type=checkbox]");
+    c.onchange=()=>d.classList.toggle("off",!c.checked);
+    d.querySelectorAll("[type=number],select").forEach(i=>i.oninput=()=>{c.checked=true;c.onchange()});
+  });
+  s.querySelector("form").onsubmit=async e=>{
+    e.preventDefault();
+    const p={};let bad="";
+    s.querySelectorAll(".lim").forEach(d=>{
+      const k=d.dataset.k,on=d.querySelector("[type=checkbox]").checked,n=+d.querySelector(".n").value,m=+d.querySelector(".m").value*+d.querySelector("select").value;
+      if(on&&!(Number.isInteger(n)&&n>=1&&n<=99))bad="Use 1 to 99 songs";
+      else if(on&&!(Number.isInteger(m)&&m>=1&&m<=720))bad="Use 1 minute to 12 hours";
+      p[k+"_on"]=on?1:0;p[k+"_n"]=n||0;p[k+"_mins"]=Math.round(m)||0;
+    });
+    if(bad){$("#lim-err").textContent=bad;return}
+    const j=await api("party/limits",p,true).catch(()=>({error:"Can't reach the Switch"}));
+    if(j.error){$("#lim-err").textContent=j.error;return}
+    if(document.activeElement)document.activeElement.blur();
+    closeLevel("sheet",closeSheet);toast("Guest limits saved");poll();
+  };
+  if(!s.classList.contains("on"))pushLevel("sheet");
+  s.classList.add("on");$("#shade").classList.add("on");
+}
 $("#acct").onclick=()=>{
+  if(guest()){toAdmin();return}
   const name=S.signed_in?(S.user||"Signed in"):"Not signed in";
   const acts=S.signed_in?[[I.artist,"Switch user",switchUser],[I.close,"Sign out",async()=>{
       if(!confirm("Sign out of "+name+" on the Switch?"))return;
       await api("x/signout",null,true);toast("Signed out");poll()}]]
     :[[I.artist,"Sign in",startLogin]];
-  sheet({t:name,s:"TIDAL account"},acts);
+  if(S.party)acts.push([I.qadd,"Guest limits",limitsSheet]);
+  if(S.party)acts.push([I.artist,"Switch to guest view",()=>guestView(true)]);
+  if(S.party)acts.push([I.lock,"Sign out as party admin",async()=>{await api("party/logout",null,true);poll()}]);
+  sheet({t:name,s:S.party?"TIDAL account · Party admin":"TIDAL account"},acts);
 };
 document.addEventListener("click",e=>{const a=e.target.closest("[data-goartist]");if(!a)return;
-  openList({src:"artist",id:a.dataset.goartist,name:a.dataset.name},{k:"artist"})});
+  goArtist("album",a.dataset.alb,a.dataset.goartist,a.dataset.name)});
 // the logo by the title: the favicon's picture, so it isn't stored twice
 document.querySelector(".logoic").style.backgroundImage='url("'+document.querySelector('link[rel=icon]').href+'")';
 // the bottom bar stays on every page, the full player included
@@ -966,9 +1270,11 @@ function navSync(){
 }
 addEventListener("resize",navSync);
 new MutationObserver(navSync).observe($("#full"),{attributes:true,attributeFilter:["class"]});
-setTab("home",true);
-navSync();
-poll();
+keepMe();
+setInterval(()=>{if(!document.hidden)keepMe()},60000);
+document.addEventListener("visibilitychange",()=>{if(!document.hidden){keepMe();askName()}});
+// who is asking (a guest or not) comes first: it decides where to start
+poll().finally(()=>{if(!stack.length)setTab(first(),true);navSync()});
 </script>
 </body>
 </html>

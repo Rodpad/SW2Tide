@@ -35,6 +35,12 @@ void gfxPageBlend(int old);
 // then LayerEnd mixes the overlay in at alpha 0..255.
 void gfxLayerBegin(int x, int y, int w, int h);
 void gfxLayerEnd(int alpha);
+// Load-in animations: AnimBegin keeps what is under the rectangle, draw the item inside it, then
+// AnimEnd shows it part way in (t 0..1) in one of the styles. One may sit inside another.
+enum { ANIM_OFF, ANIM_FADE, ANIM_RISE, ANIM_SLIDE, ANIM_ZOOM, ANIM_POP, ANIM_FLIP, ANIM_WIPE, ANIM_IRIS, ANIM_PIXELS,
+       ANIM_BLINDS, ANIM_COUNT };
+void gfxAnimBegin(int x, int y, int w, int h);
+void gfxAnimEnd(int style, float t);
 void gfxEndFrame(void);  // presents and hands the frame to the harness
 
 // Real pixels per layout pixel (3 at 4K, 1.5 at 1080p, 1 at 720p), and the canvas size.
@@ -103,6 +109,27 @@ void gfxGlowLines(const GfxLightLine *lines, int count);
 void gfxLineLight(float x0, float y0, float x1, float y1, int thick, uint32_t color);
 void gfxGlow(float cx, float cy, float rx, float ry, uint32_t color);
 void gfxDotLight(float cx, float cy, float r, uint32_t color);
+// Many small filled polygons with smooth edges at once, in order, over the whole canvas painted
+// back: shared between the threads, so thousands fit in a frame at 4K. Points are in layout
+// pixels; each polygon has count of them, following on from the last one's. Outlines may be
+// concave but shouldn't cross themselves.
+typedef struct { float x, y; } GfxPoint;
+// A polygon can be a piece of a bump-mapped sheet instead of one colour: the sheet lies along
+// ca,sa from x,y, and a pixel's place on it is u (-1..1 along) and v (v0..v1 across). Its light is
+// l0 + l1 * (v - v0), and the slopes there times su and sv; that picks from ramp.
+#define GFX_RAMP 128
+typedef struct { int8_t su, sv, tint, pad; } GfxSlope;
+typedef struct {
+    float x, y, ca, sa, ilen, curl;  // curl: how far the sheet bends sideways, times u * u - 0.3
+    const float *iwidth;  // 1 / half its width at u, 65 of them, foot to tip
+    float iw;             // and times this
+    float m0, k, v0, v1;  // v = v0 + (across - m0) * k
+    float l0, l1, su, sv; // in steps of the ramp
+    const GfxSlope *map;  // size x size, u down, v across
+    int size;             // a power of two
+} GfxBump;
+typedef struct { uint32_t color; int count; const GfxBump *bump; const uint32_t *ramp; } GfxPoly;
+void gfxPolys(uint32_t back, const GfxPoint *points, const GfxPoly *polys, int count);
 // Darkens the whole canvas: each channel times keep/256 (for trails).
 void gfxFade(int keep);
 

@@ -105,6 +105,11 @@ bool tidalPlaylistTracks(const char *uuid, ItemList *out);
 // An artist's page in rows (ITEM_HEADER ids "top", "albums", "singles"): top 10 tracks and a "More top tracks" ITEM_MENU (id = artist id)
 // when there are more, then albums and EPs/singles, newest first.
 bool tidalArtist(const char *artist_id, ItemList *out);
+// Every artist of a track or album (an Item only holds the first one's id): how many, 0 if it
+// failed. Asks TIDAL once for each, then remembers. Blocks.
+#define ARTISTS_MAX 8
+typedef struct { char id[24], name[96], cover[64]; } ArtistRef;
+int tidalArtistsOf(ItemKind kind, const char *id, ArtistRef out[ARTISTS_MAX]);
 // All of an artist's top tracks.
 bool tidalArtistTopTracks(const char *artist_id, ItemList *out);
 // Tracks like this one (TIDAL's track radio).

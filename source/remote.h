@@ -1,5 +1,5 @@
 // Phone remote: a small web page, served on the local network, that drives SW2Tide
-// from a phone or computer on the same Wi-Fi (http://<console ip>/, or :8080 when port
+// from a phone or computer on the same Wi-Fi (http://<console ip>/, or :8433 when port
 // 80 can't be had). The page and its JSON API run on the remote's own threads; anything
 // that changes the app (playback, the queue, likes, which screen is shown) is handed to
 // the main loop as a RemoteCmd, which takes them with remoteTake each frame.
@@ -23,7 +23,7 @@
 #include "tidal.h"
 
 #define REMOTE_PORT 80
-#define REMOTE_PORT_ALT 8080
+#define REMOTE_PORT_ALT 8433  // another web server has port 80 (Luke 18 Dec)
 
 typedef enum {
     RC_TOGGLE,
@@ -85,5 +85,29 @@ const char *remoteUrl(void);
 typedef json_t *(*RemoteRoute)(const char *method, const char *path, const char *query);
 void remoteSetPage(const char *html, size_t len);
 void remoteSetRoute(RemoteRoute fn);
+// Party mode (Settings > Controls): anyone opening the page is a guest, who can look for music
+// and add single songs to the queue, nothing else; the admin password gives full control back.
+// Kept in party.json, which the app and the background plugin share. The server decides what a
+// guest may do (guestMay in remote.c); the page only hides the rest.
+//   POST /api/party/login (pw= in the body)   a cookie makes that browser an admin
+//   POST /api/party/logout
+bool remotePartyOn(void);
+void remotePartySet(bool on);  // off signs every admin out
+bool remotePartyHasPassword(void);
+bool remotePartySetPassword(const char *pw);  // signs every admin out
+// How many songs each guest may queue in a stretch of time (Luke, 18 Dec): which 0 is Add to
+// queue, 1 Play next. Off: as many as they like. Admins set it here or from their phone.
+//   GET  /api/party/mine     a guest's own songs: where they are in the queue, when they play or played
+//   POST /api/party/limits   add_on, add_n, add_mins, next_on, next_n, next_mins (admins)
+typedef struct {
+    bool on;
+    int n, mins;  // n songs every mins minutes
+} PartyLimit;
+#define PARTY_MINS_MAX 720  // (songs are remembered for 12 hours after they play)
+PartyLimit remotePartyLimit(int which);
+void remotePartySetLimit(int which, PartyLimit l);
+// Who queued a track (Item.updated carries its tag): the name they gave, or "a guest". false: not a guest's.
+//   POST /api/party/name   the guest's name cookie (sw2name) onto the songs they already queued
+bool remoteQueuedBy(const Item *it, char *out, size_t size);
 // Settings > Phone remote: off closes the server.
 void remoteSetEnabled(bool on);

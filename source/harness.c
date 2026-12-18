@@ -593,11 +593,22 @@ static void updateAddress(void)
     }
 }
 
+static void dropSockets(void)
+{
+    if (g_listen >= 0) close(g_listen);
+    if (g_beacon >= 0) close(g_beacon);
+    g_listen = g_beacon = -1;
+}
+
 static void serverMain(void *arg)
 {
     (void)arg;
-    u64 next_beacon = 0;
+    u64 next_beacon = 0, last_loop = armGetSystemTick();
     while (g_running) {
+        // Sleep kills the sockets for good: new ones after it (as remote.c).
+        u64 t = armGetSystemTick();
+        if (armTicksToNs(t - last_loop) > 5000000000ull) dropSockets();
+        last_loop = t;
         if (g_listen < 0) {
             int s = socket(AF_INET, SOCK_STREAM, 0);
             if (s >= 0) {
@@ -629,12 +640,24 @@ static void serverMain(void *arg)
         }
         u64 now = armGetSystemTick();
         if (now >= next_beacon) {
+            bool had = g_address[0] != 0;
             updateAddress();
+            if (!had && g_address[0]) {  // the network is back
+                dropSockets();
+                next_beacon = now + armNsToTicks(1000000000ull);
+                continue;
+            }
             sendBeacon();
             next_beacon = now + armNsToTicks(2000000000ull);
         }
         struct pollfd p = {g_listen, POLLIN, 0};
-        if (poll(&p, 1, 250) > 0 && (p.revents & POLLIN)) {
+        int pr = poll(&p, 1, 250);
+        if (pr < 0 || (pr > 0 && (p.revents & (POLLERR | POLLHUP | POLLNVAL)))) {
+            dropSockets();
+            svcSleepThread(200000000ull);
+            continue;
+        }
+        if (pr > 0 && (p.revents & POLLIN)) {
             int c = accept(g_listen, NULL, NULL);
             if (c >= 0) {
                 handleClient(c);

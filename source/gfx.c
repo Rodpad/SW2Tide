@@ -384,6 +384,147 @@ void gfxLayerEnd(int alpha)
     mixRun();
 }
 
+// ---------------------------------------------------------------- load-in animations
+static inline uint32_t lerpPx(uint32_t a, uint32_t b, uint32_t f);
+typedef struct {
+    int X, Y, W, H;          // the whole rectangle, real pixels
+    int x0, y0, x1, y1;      // the part of it on the canvas
+    uint32_t *under, *over;  // what was there, and the item as drawn
+    size_t cap;
+} AnimLevel;
+static AnimLevel g_an[2];
+static int g_an_depth;
+static struct {
+    AnimLevel *l;
+    int style;
+    float t, e, sx, sy, dx, dy;  // scale and shift of the item
+    int a;                       // its opacity, 0..256
+    int pass;                    // 0: keep what is under, 1: keep the item, 2: mix
+    int block;
+} g_ap;
+
+static float clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+
+static void animRows(int ya, int yb)
+{
+    const AnimLevel *l = g_ap.l;
+    const int n = l->x1 - l->x0;
+    if (g_ap.pass < 2) {
+        uint32_t *buf = g_ap.pass ? l->over : l->under;
+        for (int y = ya; y < yb; y++)
+            memcpy(buf + (size_t)(y - l->y0) * n, g_canvas + (size_t)y * g_w + l->x0, (size_t)n * 4);
+        return;
+    }
+    const float cx = l->X + l->W / 2.f, cy = l->Y + l->H / 2.f;
+    const float soft = l->W * 0.22f, R = sqrtf((float)l->W * l->W + (float)l->H * l->H) / 2, rsoft = R * 0.16f;
+    const int strip = l->H / 6 > 0 ? l->H / 6 : 1;
+    const int64_t step = (int64_t)(65536.f / g_ap.sx);
+    for (int y = ya; y < yb; y++) {
+        uint32_t *row = g_canvas + (size_t)y * g_w + l->x0;
+        const uint32_t *un = l->under + (size_t)(y - l->y0) * n;
+        int sy = (int)floorf((y + 0.5f - cy - g_ap.dy) / g_ap.sy + cy);
+        if (g_ap.block > 1) sy = l->Y + (sy - l->Y) / g_ap.block * g_ap.block + g_ap.block / 2;
+        if (g_ap.block > 1 && sy >= l->y1) sy = l->y1 - 1;
+        int a = g_ap.a;
+        if (g_ap.style == ANIM_BLINDS) a = (int)(256 * clamp01((g_ap.e * 1.2f - ((y - l->Y) % strip) / (float)strip) / 0.2f));
+        if (sy < l->y0 || sy >= l->y1 || a <= 0) {
+            memcpy(row, un, (size_t)n * 4);
+            continue;
+        }
+        const uint32_t *ov = l->over + (size_t)(sy - l->y0) * n;
+        if (g_ap.style == ANIM_WIPE || g_ap.style == ANIM_IRIS) {  // in place, the opacity differs along the row
+            float edge = g_ap.style == ANIM_WIPE ? g_ap.e * (l->W + soft) : g_ap.e * (R + rsoft), dy2 = (y - cy) * (y - cy);
+            for (int i = 0; i < n; i++) {
+                float px = (float)(l->x0 + i);
+                float f = g_ap.style == ANIM_WIPE ? (edge - (px - l->X)) / soft : (edge - sqrtf((px - cx) * (px - cx) + dy2)) / rsoft;
+                row[i] = f <= 0 ? un[i] : f >= 1 ? ov[i] : 0xff000000u | lerpPx(un[i], ov[i], (uint32_t)(f * 256));
+            }
+            continue;
+        }
+        if (g_ap.block > 1) {
+            for (int i = 0; i < n; i++) {
+                int sx = l->X + (l->x0 + i - l->X) / g_ap.block * g_ap.block + g_ap.block / 2 - l->x0;
+                if (sx < 0) sx = 0;
+                if (sx >= n) sx = n - 1;
+                row[i] = 0xff000000u | lerpPx(un[i], ov[sx], (uint32_t)a);
+            }
+            continue;
+        }
+        int64_t fx = (int64_t)(((l->x0 + 0.5f - cx - g_ap.dx) / g_ap.sx + cx - l->x0) * 65536.f);
+        for (int i = 0; i < n; i++, fx += step) {
+            int64_t sx = fx >> 16;
+            row[i] = sx < 0 || sx >= n ? un[i] : a >= 256 ? ov[sx] : 0xff000000u | lerpPx(un[i], ov[sx], (uint32_t)a);
+        }
+    }
+}
+static void animPart(int part, int parts)
+{
+    int n = g_ap.l->y1 - g_ap.l->y0;
+    animRows(g_ap.l->y0 + n * part / parts, g_ap.l->y0 + n * (part + 1) / parts);
+}
+static void animRun(int pass)
+{
+    g_ap.pass = pass;
+    if ((size_t)(g_ap.l->x1 - g_ap.l->x0) * (g_ap.l->y1 - g_ap.l->y0) >= (pass < 2 ? 150000 : 20000)) runParts(animPart);
+    else animRows(g_ap.l->y0, g_ap.l->y1);
+}
+
+void gfxAnimBegin(int x, int y, int w, int h)
+{
+    if (g_an_depth++ >= 2) return;
+    AnimLevel *l = &g_an[g_an_depth - 1];
+    l->X = P(x), l->Y = P(y), l->W = P(x + w) - l->X, l->H = P(y + h) - l->Y;
+    l->x0 = l->X < 0 ? 0 : l->X, l->y0 = l->Y < 0 ? 0 : l->Y;
+    l->x1 = l->X + l->W > g_w ? g_w : l->X + l->W, l->y1 = l->Y + l->H > g_h ? g_h : l->Y + l->H;
+    if (l->x1 <= l->x0 || l->y1 <= l->y0) {
+        l->x1 = l->x0;
+        return;
+    }
+    size_t need = (size_t)(l->x1 - l->x0) * (l->y1 - l->y0) * 4;
+    if (need > l->cap) {
+        free(l->under);
+        free(l->over);
+        l->under = malloc(need), l->over = malloc(need);
+        l->cap = l->under && l->over ? need : 0;
+        if (!l->cap) {  // no memory: it is just drawn
+            free(l->under), free(l->over);
+            l->under = l->over = NULL;
+            l->x1 = l->x0;
+            return;
+        }
+    }
+    g_ap.l = l;
+    animRun(0);
+}
+
+void gfxAnimEnd(int style, float t)
+{
+    if (g_an_depth <= 0 || g_an_depth-- > 2) return;
+    AnimLevel *l = &g_an[g_an_depth];
+    if (l->x1 <= l->x0 || t >= 1 || style <= ANIM_OFF || style >= ANIM_COUNT) return;
+    t = clamp01(t);
+    float u = 1 - t, e = 1 - u * u * u;
+    g_ap.l = l, g_ap.style = style, g_ap.t = t, g_ap.e = e;
+    g_ap.sx = g_ap.sy = 1, g_ap.dx = g_ap.dy = 0, g_ap.block = 1;
+    g_ap.a = (int)(256 * e);
+    if (style == ANIM_RISE) g_ap.dy = (1 - e) * 30 * g_s;
+    else if (style == ANIM_SLIDE) g_ap.dx = (1 - e) * 60 * g_s;
+    else if (style == ANIM_ZOOM) g_ap.sx = g_ap.sy = 0.72f + 0.28f * e;
+    else if (style == ANIM_POP) {  // a little too big, then back
+        g_ap.sx = g_ap.sy = 0.45f + 0.55f * (1 - u * u * (2.9f * u - 1.9f));
+        g_ap.a = (int)(256 * clamp01(t * 3));
+    } else if (style == ANIM_FLIP) {  // turns to face you
+        g_ap.sx = sinf(e * 1.5707963f);
+        if (g_ap.sx < 0.02f) g_ap.sx = 0.02f;
+        g_ap.a = (int)(256 * clamp01(t * 4));
+    } else if (style == ANIM_PIXELS) {
+        g_ap.block = (int)(u * u * 34 * g_s) + 1;
+        g_ap.a = (int)(256 * clamp01(t * 3));
+    }
+    animRun(1);
+    animRun(2);
+}
+
 // ---------------------------------------------------------------- smooth scaling
 // Bilinear scaling of a small picture to a screen rectangle, split between the helpers.
 static struct {
@@ -1468,6 +1609,171 @@ void gfxGlowLines(const GfxLightLine *lines, int count)
     g_stroke_soft = true;
     gfxLightLines(lines, count);
     g_stroke_soft = false;
+}
+
+// ---- many polygons. The screen is cut into strips that the threads take in turn; each paints
+// its strip's background, then every polygon's rows in it (so the strip is still in the cache).
+// A polygon's edges add their signed area to a row of cells, and the running total across the
+// row is the share of each pixel it covers: exact smooth edges, at a cost near its own area.
+#define STRIP_ROWS 48
+#define POLY_W 1024  // the widest polygon, in real pixels
+static struct {
+    const GfxPoint *pts;
+    const GfxPoly *polys;
+    struct PolyBox { float x0, y0, x1, y1; int first; } *box;
+    int count, cap, next;
+    uint32_t back;
+} g_poly;
+static float g_cells[GFX_HELPERS + 1][STRIP_ROWS][POLY_W + 4];
+
+static void polyEdge(float cells[][POLY_W + 4], int *lo, int *hi, float x0, float y0, float x1, float y1, int rows, float w)
+{
+    if (y0 == y1) return;
+    float dir = 1;
+    if (y1 < y0) {
+        float t = x0; x0 = x1; x1 = t;
+        t = y0; y0 = y1; y1 = t;
+        dir = -1;
+    }
+    if (y1 <= 0 || y0 >= rows) return;
+    float slope = (x1 - x0) / (y1 - y0), x = x0;
+    if (y0 < 0) x -= y0 * slope, y0 = 0;
+    if (y1 > rows) y1 = rows;
+    for (int y = (int)y0; y < rows && y < y1; y++) {
+        float dy = fminf(y + 1, y1) - fmaxf(y, y0), xn = x + slope * dy, d = dy * dir;
+        float a = fminf(w, fmaxf(0, fminf(x, xn))), b = fminf(w, fmaxf(0, fmaxf(x, xn)));
+        x = xn;
+        float *c = cells[y];
+        int i = (int)a, e = (int)ceilf(b);
+        if (i < lo[y]) lo[y] = i;
+        if (e <= i + 1) {
+            float m = d * (0.5f * (a + b) - i);
+            c[i] += d - m, c[i + 1] += m;
+            if (i + 1 > hi[y]) hi[y] = i + 1;
+            continue;
+        }
+        float s = 1 / (b - a), af = a - i, bf = b - e + 1, first = 0.5f * s * (1 - af) * (1 - af), last = 0.5f * s * bf * bf;
+        c[i] += d * first;
+        if (e == i + 2) c[i + 1] += d * (1 - first - last);
+        else {
+            float second = s * (1.5f - af);
+            c[i + 1] += d * (second - first);
+            for (int k = i + 2; k < e - 1; k++) c[k] += d * s;
+            c[e - 1] += d * (1 - (second + (e - i - 3) * s) - last);
+        }
+        c[e] += d * last;
+        if (e > hi[y]) hi[y] = e;
+    }
+}
+
+// Where a pixel is on a bump-mapped sheet, and the light there.
+static inline void bumpAt(const GfxBump *b, float x, float y, float *u, float *v)
+{
+    float dx = x - b->x, dy = y - b->y, s = (dx * b->ca + dy * b->sa) * b->ilen;
+    s = s < -1 ? -1 : s > 1 ? 1 : s;
+    float m = (dy * b->ca - dx * b->sa - b->curl * (s * s - 0.3f)) * b->iw * b->iwidth[(int)((s + 1) * 32)];
+    float w = b->v0 + (m - b->m0) * b->k;
+    *u = s, *v = w < b->v0 ? b->v0 : w > b->v1 ? b->v1 : w;
+}
+
+// One row of one, over the pixels lo..hi. Worked out every 16 pixels and even in between.
+static void bumpRow(uint32_t *row, float *c, int lo, int hi, int end, int left, float y, const GfxBump *b, const uint32_t *ramp)
+{
+    const float px = 1 / g_s, half = b->size * 32768.f;
+    const int top = b->size - 1, size = b->size;
+    const int su = (int)(b->su * 256), sv = (int)(b->sv * 256);
+    float sum = 0, u0, v0, u1, v1;
+    int a = 0;
+    y *= px;
+    bumpAt(b, (left + lo + 0.5f) * px, y, &u0, &v0);
+    for (int x = lo; x <= hi; u0 = u1, v0 = v1) {
+        int n = hi - x + 1 < 16 ? hi - x + 1 : 16;
+        bumpAt(b, (left + x + n + 0.5f) * px, y, &u1, &v1);
+        float each = 1.f / n;
+        int u = (int)((u0 + 1) * half), v = (int)((v0 + 1) * half), l = (int)((b->l0 + b->l1 * (v0 - b->v0)) * 65536);
+        int du = (int)((u1 - u0) * half * each), dv = (int)((v1 - v0) * half * each), dl = (int)(b->l1 * (v1 - v0) * 65536 * each);
+        for (int e = x + n; x < e; x++, u += du, v += dv, l += dl) {
+            if (c[x] != 0) {
+                sum += c[x];
+                c[x] = 0;
+                a = (int)(fabsf(sum) * 255.f + 0.5f);
+            }
+            if (x >= end || a <= 0) continue;
+            int i = u >> 16, j = v >> 16;
+            const GfxSlope *t = &b->map[(i > top ? top : i) * size + (j > top ? top : j)];
+            int k = (l + (t->su * su + t->sv * sv) * 4 + t->tint * 65536) >> 16;  // (a slope of 64 is one)
+            uint32_t color = ramp[k < 0 ? 0 : k >= GFX_RAMP ? GFX_RAMP - 1 : k];
+            row[x] = a >= 255 ? color : blend(row[x], color, a);
+        }
+    }
+}
+
+static void polysPart(int part, int parts)
+{
+    (void)parts;
+    float (*cells)[POLY_W + 4] = g_cells[part];
+    int strips = (g_h + STRIP_ROWS - 1) / STRIP_ROWS, strip;
+    while ((strip = __atomic_fetch_add(&g_poly.next, 1, __ATOMIC_RELAXED)) < strips) {
+        int top = strip * STRIP_ROWS, rows = g_h - top < STRIP_ROWS ? g_h - top : STRIP_ROWS;
+        fillRows(0, top, g_w, top + rows, g_poly.back, 255);
+        for (int n = 0; n < g_poly.count; n++) {
+            const struct PolyBox *b = &g_poly.box[n];
+            if (b->y1 <= top || b->y0 >= top + rows) continue;
+            int left = b->x0 < 0 ? 0 : (int)b->x0, right = b->x1 > g_w ? g_w : (int)ceilf(b->x1);
+            if (right - left > POLY_W) right = left + POLY_W;
+            if (right <= left) continue;
+            int ra = b->y0 > top ? (int)b->y0 - top : 0, rb = b->y1 < top + rows ? (int)ceilf(b->y1) - top : rows;
+            int lo[STRIP_ROWS], hi[STRIP_ROWS];
+            for (int y = ra; y < rb; y++) lo[y] = POLY_W, hi[y] = -1;
+            const GfxPoint *p = g_poly.pts + b->first;
+            int count = g_poly.polys[n].count;
+            const GfxPoint *q = &p[count - 1];
+            for (int k = 0; k < count; q = &p[k++])
+                polyEdge(cells, lo, hi, q->x * g_s - left, q->y * g_s - top, p[k].x * g_s - left, p[k].y * g_s - top, rows,
+                         right - left);
+            uint32_t color = g_poly.polys[n].color;
+            for (int y = ra; y < rb; y++) {
+                uint32_t *row = g_canvas + (size_t)(top + y) * g_w + left;
+                float sum = 0, *c = cells[y];
+                int a = 0, end = right - left;
+                if (g_poly.polys[n].bump) {
+                    if (hi[y] >= lo[y])
+                        bumpRow(row, c, lo[y], hi[y], end, left, top + y + 0.5f, g_poly.polys[n].bump, g_poly.polys[n].ramp);
+                    continue;
+                }
+                for (int x = lo[y]; x <= hi[y]; x++) {
+                    if (c[x] != 0) {  // (it only changes at the edges)
+                        sum += c[x];
+                        c[x] = 0;
+                        a = (int)(fabsf(sum) * 255.f + 0.5f);
+                    }
+                    if (x >= end || a <= 0) continue;
+                    row[x] = a >= 255 ? color : blend(row[x], color, a);
+                }
+            }
+        }
+    }
+}
+
+void gfxPolys(uint32_t back, const GfxPoint *points, const GfxPoly *polys, int count)
+{
+    if (count > g_poly.cap) {
+        void *bigger = realloc(g_poly.box, (size_t)count * 2 * sizeof *g_poly.box);
+        if (bigger) g_poly.box = bigger, g_poly.cap = count * 2;
+        else count = g_poly.cap;
+    }
+    int first = 0;
+    for (int n = 0; n < count; n++) {
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+        for (int k = first; k < first + polys[n].count; k++) {
+            x0 = fminf(x0, points[k].x), x1 = fmaxf(x1, points[k].x);
+            y0 = fminf(y0, points[k].y), y1 = fmaxf(y1, points[k].y);
+        }
+        g_poly.box[n] = (struct PolyBox){x0 * g_s, y0 * g_s, x1 * g_s, y1 * g_s, first};
+        first += polys[n].count;
+    }
+    g_poly.pts = points, g_poly.polys = polys, g_poly.count = count, g_poly.back = back, g_poly.next = 0;
+    runParts(polysPart);
 }
 
 static struct {

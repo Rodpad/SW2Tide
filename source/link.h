@@ -61,8 +61,10 @@ typedef struct {
 bool linkConnect(void);  // true: the plugin plays from now on
 bool linkOn(void);
 void linkClose(void);    // the app is closing: the plugin carries on as it is
+void linkTick(void);     // each frame, once linked: links again if sleep broke it
 int linkCall(const LinkCall *c, const Item *items, Item *ret_item);
 void linkStatus(PlayerStatus *out);
+unsigned linkQueueSeq(void);  // changes each time the plugin sends the queue
 int linkQueueItems(int section, int offset, Item *out, int max);
 int linkSamples(float *out, int n);
 #endif
