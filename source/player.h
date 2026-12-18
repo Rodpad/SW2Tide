@@ -49,7 +49,13 @@ int playerQueueItems(int section, int offset, Item *out, int max);
 void playerQueueJump(int section, int index);  // plays it (user queue: drops those before it)
 void playerQueueRemove(int section, int index);
 void playerQueueMove(int section, int index, int dir);  // -1 up, 1 down
-void playerQueueClear(void);  // empties the user's queue and the rest of the list; the track playing goes on
+void playerQueueClear(void);
+// Puts the queue back as it was before the last playerQueueRemove or playerQueueClear, if the
+// same track is still playing. false: nothing to undo, or too late.
+bool playerQueueUndo(void);
+void playerUndoDrop(void);
+// What plays after this track (the user's queue first), without moving to it.
+bool playerPeekNext(Item *out);  // empties the user's queue and the rest of the list; the track playing goes on
 // The queue, the track playing and its place, kept between runs. playerRestore shows the
 // track paused there (it opens when Play is pressed); false if there was nothing to restore.
 void playerSave(const char *path);
@@ -78,3 +84,4 @@ void playerProbeAudio(void);  // logs what the audio services offer
 // The n most recent mono samples (-1..1) at the point that is being heard now.
 // Returns the output sample rate.
 int playerSamples(float *out, int n);
+unsigned playerQueueHash(void);  // changes whenever the queue does

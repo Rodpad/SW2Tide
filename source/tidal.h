@@ -24,7 +24,9 @@ typedef struct {
     char album_id[24];  // tracks: their album; albums: themselves
     char artist_id[24]; // tracks and albums: the main artist
     long long played;   // filled in by the UI from its play history (unix time, 0 = never)
-    int track_no, disc; // tracks: position on the album and disc (0 = unknown)
+    int track_no;       // tracks: position on the album (0 = unknown)
+    short disc;         // tracks: disc (0 = unknown)
+    short popularity;   // TIDAL's popularity, 0-100 (0 = unknown); shares disc's old int, so Item keeps its size
 } Item;
 
 typedef struct {
@@ -61,10 +63,19 @@ typedef struct {
 void tidalStreamFree(TidalStream *s);
 
 bool tidalInit(void);  // loads the saved session; true if signed in
+bool tidalReload(void);  // loads it again (another process signed in)
 bool tidalSignedIn(void);
 long long tidalUserId(void);
 void tidalClearFavorites(void);
 const char *tidalUserName(void);
+const char *tidalUserPicture(void);
+typedef struct {
+    long long id;
+    char name[96];
+    char pic[320];
+} TidalAccount;
+int tidalAccounts(TidalAccount *out, int max);  // remembered accounts but the current one
+int tidalSwitchTo(long long id);  // a remembered account, checked: 1 ok, -1 signed out by TIDAL, 0 failed  // from the last tidalLoadProfile ("" if none)
 // Fetches the TIDAL profile's display name (also kept as tidalUserName) and its
 // picture URL (empty if none). Network: call off the UI thread.
 bool tidalLoadProfile(char *name, int name_size, char *pic_url, int pic_size);
@@ -98,6 +109,8 @@ bool tidalArtist(const char *artist_id, ItemList *out);
 bool tidalArtistTopTracks(const char *artist_id, ItemList *out);
 // Tracks like this one (TIDAL's track radio).
 bool tidalTrackRadio(const char *track_id, ItemList *out);
+// The artist's radio (v1 radio, else their ARTIST_MIX).
+bool tidalArtistRadio(const char *artist_id, ItemList *out);
 // A track's lyrics: plain text and synced "[mm:ss.xx] line" rows (either may be NULL; free them).
 bool tidalLyrics(const char *track_id, char **plain, char **synced, char *err, size_t err_size);
 // types: SEARCH_* bits, the kinds of result wanted (0 = all).
@@ -107,6 +120,7 @@ bool tidalSearch(const char *query, int types, ItemList *out);
 // The bio is paragraphs. Credits are lines: \x01 starts a heading, else "Role\tNames".
 char *tidalArtistBio(const char *artist_id, char *err, int err_size);
 char *tidalAlbumCredits(const char *album_id, char *err, int err_size);
+int tidalAlbumYear(const char *album_id);  // the album's release year, 0 if unknown (blocking)
 // TIDAL's own "Recently played" (from the home page), newest first.
 bool tidalRecentlyPlayed(ItemList *out);
 
@@ -142,7 +156,9 @@ bool tidalPlaylistAdd(const char *uuid, const char *track_ids, char *err, int er
 bool tidalPlaylistCreate(const char *title, char *uuid, int uuid_size, char *err, int err_size);
 // Edits to the user's own playlists. pos is the track's place among the playlist's tracks
 // (tidalPlaylistTracks order) and track_id is checked against it; dir -1 moves it up, 1 down.
-bool tidalPlaylistRemove(const char *uuid, int pos, const char *track_id, char *err, int err_size);
+// raw (may be NULL): the track's place in TIDAL's own list, for tidalPlaylistInsert to undo it.
+bool tidalPlaylistRemove(const char *uuid, int pos, const char *track_id, int *raw, char *err, int err_size);
+bool tidalPlaylistInsert(const char *uuid, const char *track_id, int at, char *err, int err_size);
 bool tidalPlaylistMove(const char *uuid, int pos, const char *track_id, int dir, char *err, int err_size);
 // description NULL keeps the playlist's own.
 bool tidalPlaylistRename(const char *uuid, const char *title, const char *description, char *err, int err_size);

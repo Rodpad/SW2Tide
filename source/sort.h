@@ -14,6 +14,7 @@ typedef enum {
     SORT_ALBUM,     // A-Z, then TIDAL order
     SORT_DURATION,  // shortest first
     SORT_RELEASED,  // newest first
+    SORT_POPULAR,   // TIDAL's popularity, most popular first
     SORT_KEYS
 } SortKey;
 

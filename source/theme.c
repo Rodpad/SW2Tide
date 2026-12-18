@@ -39,11 +39,25 @@ static const ThemeDef THEMES[THEME_COUNT] = {
     [THEME_GALAXY] = {"Galaxy", RGB(140, 110, 255), RGB(255, 120, 220), RGB(8, 7, 22), RGB(17, 15, 38),
                       RGB(34, 30, 70), RGB(150, 145, 190), 0},
     [THEME_MONO] = PLAIN("Mono", RGB(240, 240, 240)),
+    // Its colours follow the playing track's cover (themeFrame); these are until one is known.
+    [THEME_ALBUM] = {"Album art", RGB(64, 156, 255), RGB(64, 156, 255), RGB(14, 15, 19), RGB(22, 24, 30),
+                     RGB(40, 44, 56), RGB(140, 146, 160), 3},
 };
 
 ThemeColours g_theme;
 static int g_cur = -1;
 static float g_hue;  // Rainbow's current hue, degrees
+static float g_art_h = 212.f, g_art_s = 0.75f;       // Album art: where it is now (hue, saturation)
+static float g_art_th = 212.f, g_art_ts = 0.75f;     // and where it is going
+static u64 g_art_ms;                                 // its last step
+static void albumArtStep(u64 ms);
+// Relative luminance (0..1) of an RGB() colour, as WCAG measures contrast.
+static float lumaOf(uint32_t c)
+{
+    float ch[3] = {(c & 255) / 255.f, ((c >> 8) & 255) / 255.f, ((c >> 16) & 255) / 255.f};
+    for (int i = 0; i < 3; i++) ch[i] = ch[i] <= 0.04045f ? ch[i] / 12.92f : powf((ch[i] + 0.055f) / 1.055f, 2.4f);
+    return 0.2126f * ch[0] + 0.7152f * ch[1] + 0.0722f * ch[2];
+}
 
 uint32_t themeMix(uint32_t a, uint32_t b, int t)
 {
@@ -116,7 +130,52 @@ void themeFrame(void)
         // Aurora: sways between green and violet, once every 20 seconds.
         float k = 0.5f - 0.5f * cosf((float)(ms % 20000) * (6.2831853f / 20000.f));
         derive(hsv(150.f + 120.f * k, 0.72f, 1.f), hsv(270.f - 120.f * k, 0.65f, 1.f));
+    } else if (THEMES[g_cur].anim == 3) {
+        albumArtStep(ms);
     }
+}
+
+void themeSetArt(uint32_t rgb)
+{
+    if (!rgb) return;
+    float r = (rgb & 255) / 255.f, g = ((rgb >> 8) & 255) / 255.f, b = ((rgb >> 16) & 255) / 255.f;
+    float mx = fmaxf(r, fmaxf(g, b)), mn = fminf(r, fminf(g, b)), d = mx - mn, h = 0;
+    if (d > 1e-4f) {
+        if (mx == r) h = 60.f * fmodf((g - b) / d, 6.f);
+        else if (mx == g) h = 60.f * ((b - r) / d + 2.f);
+        else h = 60.f * ((r - g) / d + 4.f);
+        if (h < 0) h += 360.f;
+    }
+    float sat = mx > 0 ? d / mx : 0;
+    if (sat < 0.12f) {  // a black-and-white cover: a quiet silver, keeping the hue it had
+        g_art_ts = 0.08f;
+        return;
+    }
+    g_art_th = h;
+    g_art_ts = fminf(0.85f, fmaxf(0.55f, sat));  // always vivid enough to read as the accent
+}
+
+// Album art: eases the colours to the cover's over about a second (the short way round the wheel).
+static void albumArtStep(u64 ms)
+{
+    float dt = g_art_ms ? (float)(ms - g_art_ms) / 1000.f : 1.f;
+    g_art_ms = ms;
+    float k = 1.f - expf(-dt * 3.f);
+    float dh = fmodf(g_art_th - g_art_h + 540.f, 360.f) - 180.f;
+    g_art_h = fmodf(g_art_h + dh * k + 360.f, 360.f);
+    g_art_s += (g_art_ts - g_art_s) * k;
+    // Backgrounds: the standard greys with a little of the cover's hue in them.
+    float tint = g_art_s * 0.9f;
+    g_theme.bg = themeMix(RGB(14, 15, 19), hsv(g_art_h, 0.6f, 0.13f), (int)(255 * tint * 0.55f));
+    g_theme.panel = themeMix(RGB(22, 24, 30), hsv(g_art_h, 0.5f, 0.19f), (int)(255 * tint * 0.55f));
+    g_theme.sel = themeMix(RGB(40, 44, 56), hsv(g_art_h, 0.45f, 0.32f), (int)(255 * tint * 0.5f));
+    g_theme.dim = themeMix(RGB(140, 146, 160), hsv(g_art_h, 0.2f, 0.68f), (int)(255 * tint * 0.5f));
+    // Readable: the accent must stand out from the dark backgrounds and keep dark text on it
+    // legible, so deep hues (blue, violet, red) are lifted towards white until bright enough.
+    float sat = g_art_s;
+    uint32_t a = hsv(g_art_h, sat, 1.f);
+    while (sat > 0.2f && lumaOf(a) < 0.42f) sat -= 0.04f, a = hsv(g_art_h, sat, 1.f);
+    derive(a, a);
 }
 
 uint32_t themeBarColour(uint32_t tint, int b, int bands)
@@ -129,7 +188,11 @@ uint32_t themeBarColour(uint32_t tint, int b, int bands)
 
 void themeDrawSwatch(int t, int cx, int cy, int r)
 {
-    if (t == THEME_RAINBOW) {
+    if (t == THEME_ALBUM) {  // a record: the cover's colour now, round a dark centre
+        gfxCircle(cx, cy, r, hsv(g_art_h, g_art_s, 1.f));
+        gfxCircle(cx, cy, r * 9 / 20, RGB(20, 20, 24));
+        gfxCircle(cx, cy, r * 3 / 20, hsv(g_art_h, g_art_s, 1.f));
+    } else if (t == THEME_RAINBOW) {
         for (int i = 0; i < 5; i++) gfxCircle(cx, cy, r - i * r / 5, hsv(g_hue + i * 60.f, 0.8f, 1.f));
     } else if (THEMES[t].accent2 != THEMES[t].accent) {  // two-tone: accent ring round the second colour
         if (THEMES[t].bg) gfxCircle(cx, cy, r, THEMES[t].bg);

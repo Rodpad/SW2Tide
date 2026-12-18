@@ -18,7 +18,7 @@ endif
 
 APP_TITLE	:=	SW2Tide
 APP_AUTHOR	:=	Rodpad
-APP_VERSION	:=	0.81
+APP_VERSION	:=	0.90
 
 TARGET		:=	sw2tide
 BUILD		:=	build
@@ -55,6 +55,11 @@ export NROFLAGS += --icon=$(APP_ICON) --nacp=$(CURDIR)/$(TARGET).nacp --romfsdir
 all: $(BUILD)
 $(BUILD):
 	@[ -d $@ ] || mkdir -p $@
+	@# The background player (plugin/), carried in romfs so the app installs and updates it.
+	@$(MAKE) --no-print-directory -C $(CURDIR)/plugin
+	@mkdir -p $(CURDIR)/$(ROMFS)/plugin
+	@cmp -s $(CURDIR)/plugin/sw2tide-core.nro $(CURDIR)/$(ROMFS)/plugin/sw2tide-core.nro || cp $(CURDIR)/plugin/sw2tide-core.nro $(CURDIR)/$(ROMFS)/plugin/
+	@cmp -s $(CURDIR)/plugin/sw2tide-plugin.nso $(CURDIR)/$(ROMFS)/plugin/sw2tide-plugin.nso || cp $(CURDIR)/plugin/sw2tide-plugin.nso $(CURDIR)/$(ROMFS)/plugin/
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 clean:
 	@rm -fr $(BUILD) $(TARGET).nro $(TARGET).nacp $(TARGET).elf

@@ -3,6 +3,7 @@
 #include <switch.h>
 #include <errno.h>
 #include <malloc.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,6 +44,7 @@ typedef struct {
     uint8_t *rgba;
     int w, h;
     uint32_t average;
+    uint32_t vivid;  // its most colourful colour (album-art theme)
     u64 used;  // frame it was last asked for (prefetches ask a little in the past)
     u64 failed_at;  // frame it failed; tried again a while later
 } Slot;
@@ -56,6 +58,7 @@ typedef struct {
 
 static Pool g_pool[POOLS];
 static Slot g_large;
+static Slot g_large_next;  // the next track's cover, loaded early so it shows at once
 static int g_large_px = 640;
 static Mutex g_lock;
 static Thread g_threads[WORKERS];
@@ -120,6 +123,54 @@ static uint32_t averageOf(const uint8_t *p, int w, int h)
         b += p[4 * i + 2];
     }
     return n ? RGB(r / n, g / n, b / n) : RGB(30, 30, 30);
+}
+
+// The picture's main colour as a person would name it: the hue most of its coloured pixels
+// share (24 hue bins of 15 degrees, a 75-degree window, counted by pixels rather than by how
+// vivid they are, so a big teal background beats a little bright red), then the average of the
+// pixels in that hue range. Mostly grey covers give their plain average. Every 3rd pixel.
+static uint32_t vividOf(const uint8_t *p, int w, int h)
+{
+    enum { BINS = 24 };
+    double hist[BINS] = {0};
+    unsigned long n = (unsigned long)w * h, coloured = 0, seen = 0;
+    for (unsigned long i = 0; i < n; i += 3) {
+        int r = p[4 * i], g = p[4 * i + 1], b = p[4 * i + 2];
+        int mx = r > g ? (r > b ? r : b) : (g > b ? g : b), mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+        seen++;
+        if (mx < 31 || (mx - mn) * 100 < mx * 12) continue;  // too dark, or grey
+        float d = (float)(mx - mn), hue;
+        if (mx == r) hue = 60.f * fmodf((g - b) / d, 6.f);
+        else if (mx == g) hue = 60.f * ((b - r) / d + 2.f);
+        else hue = 60.f * ((r - g) / d + 4.f);
+        if (hue < 0) hue += 360.f;
+        hist[(int)(hue / 15.f) % BINS] += 1.0;
+        coloured++;
+    }
+    if (!seen || coloured * 100 < seen * 6) return averageOf(p, w, h);
+    int best = 0;
+    double best_v = -1;
+    for (int k = 0; k < BINS; k++) {
+        double v = 0;
+        for (int d = -2; d <= 2; d++) v += hist[(k + d + BINS) % BINS] * (3 - abs(d));
+        if (v > best_v) best_v = v, best = k;
+    }
+    double r = 0, g = 0, b = 0, cnt = 0;
+    for (unsigned long i = 0; i < n; i += 3) {
+        int pr = p[4 * i], pg = p[4 * i + 1], pb = p[4 * i + 2];
+        int mx = pr > pg ? (pr > pb ? pr : pb) : (pg > pb ? pg : pb), mn = pr < pg ? (pr < pb ? pr : pb) : (pg < pb ? pg : pb);
+        if (mx < 31 || (mx - mn) * 100 < mx * 12) continue;
+        float d = (float)(mx - mn), hue;
+        if (mx == pr) hue = 60.f * fmodf((pg - pb) / d, 6.f);
+        else if (mx == pg) hue = 60.f * ((pb - pr) / d + 2.f);
+        else hue = 60.f * ((pr - pg) / d + 4.f);
+        if (hue < 0) hue += 360.f;
+        int k = (int)(hue / 15.f) % BINS, off = (k - best + BINS) % BINS;
+        if (off > 2 && off < BINS - 2) continue;
+        r += pr, g += pg, b += pb, cnt++;
+    }
+    if (cnt < 1) return averageOf(p, w, h);
+    return RGB((int)(r / cnt), (int)(g / cnt), (int)(b / cnt));
 }
 
 // ---------------------------------------------------------------- SD card cache
@@ -366,6 +417,7 @@ static void load(NetConn *conn, Slot *s, const char *id, bool large, int fetch_p
         }
     }
     uint32_t avg = out ? averageOf(out, w, h) : RGB(30, 30, 30);
+    uint32_t vivid = out && large ? vividOf(out, w, h) : avg;
     mutexLock(&g_lock);
     if (strcmp(s->id, id) == 0 && s->state == LOADING) {
         free(s->rgba);
@@ -373,6 +425,7 @@ static void load(NetConn *conn, Slot *s, const char *id, bool large, int fetch_p
         s->w = w;
         s->h = h;
         s->average = avg;
+        s->vivid = vivid;
         s->state = out ? READY : FAILED;
         s->failed_at = g_frame;
     } else {
@@ -400,8 +453,8 @@ static void artMain(void *arg)
         int fetch_px = 0, keep_px = 0;
         char id[64];
         mutexLock(&g_lock);
-        if (g_large.state == WANTED) {
-            pick = &g_large;
+        if (g_large.state == WANTED || g_large_next.state == WANTED) {
+            pick = g_large.state == WANTED ? &g_large : &g_large_next;
             large = true;
             fetch_px = g_large_px;
         } else {
@@ -512,6 +565,8 @@ void artExit(void)
         }
     free(g_large.rgba);
     g_large.rgba = NULL;
+    free(g_large_next.rgba);
+    g_large_next.rgba = NULL;
 }
 
 void artFrame(void)
@@ -536,6 +591,7 @@ static bool fill(Slot *s, Art *out)
     out->w = s->w;
     out->h = s->h;
     out->average = s->average;
+    out->vivid = s->vivid;
     return true;
 }
 
@@ -588,6 +644,12 @@ bool artLarge(const char *cover, Art *out)
     if (!cover || !cover[0]) return false;
     mutexLock(&g_lock);
     Slot *s = &g_large;
+    if (strcmp(s->id, cover) != 0 && s->state != LOADING && strcmp(g_large_next.id, cover) == 0 &&
+        g_large_next.state == READY) {  // loaded early: it takes over now
+        Slot t = *s;
+        *s = g_large_next;
+        g_large_next = t;
+    }
     if (strcmp(s->id, cover) != 0 && s->state != LOADING) {
         free(s->rgba);
         s->rgba = NULL;
@@ -597,4 +659,18 @@ bool artLarge(const char *cover, Art *out)
     bool ok = strcmp(s->id, cover) == 0 && fill(s, out);
     mutexUnlock(&g_lock);
     return ok;
+}
+
+void artLargeNext(const char *cover)
+{
+    if (!cover || !cover[0]) return;
+    mutexLock(&g_lock);
+    Slot *s = &g_large_next;
+    if (strcmp(g_large.id, cover) != 0 && strcmp(s->id, cover) != 0 && s->state != LOADING) {
+        free(s->rgba);
+        s->rgba = NULL;
+        snprintf(s->id, sizeof s->id, "%s", cover);
+        s->state = WANTED;
+    }
+    mutexUnlock(&g_lock);
 }

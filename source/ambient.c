@@ -299,8 +299,9 @@ static void drawAurora(uint32_t tint)
         float u = (float)x / LW;
         float fold = fsin(u * 1.7f + scroll + t * 0.047f);
         float detail = fsin(u * 3.4f - scroll * 1.6f - t * 0.029f);
-        float edge = LH * (0.6f + lift + 0.14f * fold + 0.055f * detail);
-        float back = LH * (0.38f + lift_far + 0.12f * fsin(u * 1.1f + scroll_far - t * 0.034f));
+        // (moved down 0.2 on 17 Dec: less of the dark ground, more of the lights)
+        float edge = LH * (0.8f + lift + 0.14f * fold + 0.055f * detail);
+        float back = LH * (0.58f + lift_far + 0.12f * fsin(u * 1.1f + scroll_far - t * 0.034f));
         float rays = fsin(u * 13 + scroll * 9 + 0.46f * detail + t * 0.023f);
         float height = 18 + 11 * (1 + rays) + 18 * f->pulse;
         uint32_t near = hsv(hue + 26 * fold, 0.73f, level * (0.62f + 0.2f * f->glow));

@@ -16,13 +16,15 @@ extern ThemeColours g_theme;
 
 enum { THEME_TEAL, THEME_BLUE, THEME_PURPLE, THEME_PINK, THEME_RED, THEME_ORANGE, THEME_GOLD, THEME_GREEN,
        THEME_NEON, THEME_RAINBOW, THEME_SUNSET, THEME_OCEAN, THEME_AURORA, THEME_FIRE, THEME_MATRIX, THEME_GALAXY,
-       THEME_MONO, THEME_COUNT };
+       THEME_MONO, THEME_ALBUM, THEME_COUNT };
 // Saved theme numbers must keep their meaning: only ever add new themes at the end.
 
 const char *themeName(int t);
 int themeGet(void);
 void themeSet(int t);   // out of range: Blue (the default)
-void themeFrame(void);  // once per frame, before drawing: animates Rainbow
+void themeFrame(void);  // once per frame, before drawing: animates Rainbow (and eases Album art)
+// Album art theme: the playing track's cover colour (0: none, keeps the last one).
+void themeSetArt(uint32_t rgb);
 // Colour of visualiser bar b of bands; tint is the cover's colour.
 uint32_t themeBarColour(uint32_t tint, int b, int bands);
 // Draws theme t's swatch: a filled circle of radius r at (cx, cy).

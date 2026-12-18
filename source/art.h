@@ -9,6 +9,7 @@ typedef struct {
     const uint8_t *rgba;  // RGBA, R in the low byte
     int w, h;
     uint32_t average;  // average colour as RGB() value
+    uint32_t vivid;    // large covers: its most colourful colour (else the average)
 } Art;
 
 void artInit(void);
@@ -23,3 +24,5 @@ bool artThumbSized(const char *cover, int units, Art *out);
 void artPrefetch(const char *cover, int units);
 // The large cover for the player; false while it loads.
 bool artLarge(const char *cover, Art *out);
+// Loads the next track's large cover early, so artLarge has it the moment it is asked for.
+void artLargeNext(const char *cover);

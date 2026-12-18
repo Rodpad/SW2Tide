@@ -29,6 +29,7 @@ void harnessLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 // Buttons held by remote input this frame (HidNpadButton bits).
 uint64_t harnessHeldButtons(void);
+bool harnessTouch(int *x, int *y);  // a scripted touch from /touch, in screen pixels
 
 // Called by the renderer after a frame: keeps a copy for /shot.
 void harnessFrame(const uint32_t *rgba, int width, int height, int stride_px);

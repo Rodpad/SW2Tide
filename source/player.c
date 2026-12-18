@@ -22,6 +22,22 @@
 
 #include "harness.h"
 
+// With the background player installed, it plays and the app's calls go to it (link.h).
+#ifndef SW2_PLUGIN
+#include "link.h"
+#define LINKED(...) do { if (linkOn()) { __VA_ARGS__; } } while (0)
+static int lcall(uint32_t fn, int a, int b, int c, double t, const char *str, const Item *items, int n, Item *ret)
+{
+    LinkCall k = {.fn = fn, .a = a, .b = b, .c = c, .t = t, .nitems = (uint32_t)(n > 0 ? n : 0)};
+    if (str) snprintf(k.s, sizeof k.s, "%s", str);
+    return linkCall(&k, items, ret);
+}
+#define L0(fn) lcall(fn, 0, 0, 0, 0, NULL, NULL, 0, NULL)
+static bool g_link_reset;  // the account changed: a restore is taken (at start one is not)
+#else
+#define LINKED(...) do { } while (0)
+#endif
+
 #define RING_SIZE (16 * 1024 * 1024)
 #define AUDIO_BUFFERS 4
 #define BUFFER_FRAMES 3072
@@ -351,6 +367,7 @@ static u64 framesAhead(void) { return (u64)queuedBuffers() * BUFFER_FRAMES + g_f
 
 int playerSamples(float *out, int n)
 {
+    LINKED(return linkSamples(out, n));
     if (n > TAP_SIZE / 2) n = TAP_SIZE / 2;
     mutexLock(&g_tap_lock);
     u64 ahead = framesAhead();
@@ -383,6 +400,27 @@ static bool g_play_uq;
 static bool g_shuffle;
 static int g_repeat, g_norm;
 
+static const char *artistKey(const Item *it) { return it->artist_id[0] ? it->artist_id : it->artist; }
+
+// Smart shuffle: no artist twice in a row where it can be helped. A track by the same artist as
+// the one before swaps with the next one further on by someone else.
+static void spreadArtistsLocked(void)
+{
+    int moved = 0;
+    for (int i = 1; i < g_order_count; i++) {
+        const char *prev = artistKey(&g_queue[g_order[i - 1]]);
+        if (strcasecmp(artistKey(&g_queue[g_order[i]]), prev) != 0) continue;
+        int j = i + 1;
+        while (j < g_order_count && strcasecmp(artistKey(&g_queue[g_order[j]]), prev) == 0) j++;
+        if (j >= g_order_count) break;  // only theirs left
+        int t = g_order[i];
+        g_order[i] = g_order[j];
+        g_order[j] = t;
+        moved++;
+    }
+    if (moved) LOG("player: smart shuffle moved %d track(s) apart", moved);
+}
+
 // Rebuilds the play order with queue entry first (-1: none) as the current one.
 static void buildOrderLocked(int first)
 {
@@ -410,6 +448,7 @@ static void buildOrderLocked(int first)
                     break;
                 }
         g_pos = 0;
+        spreadArtistsLocked();
     }
     g_index = g_queue_count ? g_order[g_pos] : 0;
     g_status.shuffle = g_shuffle;
@@ -823,6 +862,10 @@ static volatile bool g_prep_cancel;
 static bool g_gapless = true;
 static int g_crossfade;    // seconds, 0 = off
 static bool g_keep_tail;   // the last track ended by itself: what is queued of it plays out
+static volatile bool g_fading;  // a crossfade is playing both tracks
+static char g_prep_id[64];      // the track prepStart was last asked for
+// The next track opens this far into one (not only near its end), so Next starts it at once.
+#define PRELOAD_S 4.0
 
 static void prepMain(void *arg)
 {
@@ -861,6 +904,7 @@ static void prepStart(const Item *next)
     if (!s->ring.data) return;
     sourceClose(s);
     s->track = *next;
+    snprintf(g_prep_id, sizeof g_prep_id, "%s", next->id);
     g_prep_cancel = false;
     g_prep_state = PREP_WORKING;
     if (R_FAILED(threadCreate(&g_prep_thread, prepMain, s, NULL, 0x80000, 0x2C, -2))) {
@@ -889,6 +933,26 @@ static void prepCancel(void)
     sourceClose(NXT);
     g_prep_state = PREP_NONE;
     g_prep_cancel = false;
+    g_prep_id[0] = 0;
+}
+
+// Takes the track opened early as the one to play, if it is `id` and ready (waiting for it if
+// it is still opening). false: it's something else, failed, or was stopped.
+static bool prepTake(const char *id, u32 generation)
+{
+    if (g_prep_state == PREP_NONE || strcmp(g_prep_id, id) != 0) return false;
+    while (g_prep_state == PREP_WORKING && g_generation == generation && g_running) svcSleepThread(5000000ull);
+    prepJoin();
+    if (g_prep_state != PREP_READY || g_generation != generation) return false;
+    mutexLock(&NXT->ring.lock);
+    bool aborted = NXT->ring.abort || NXT->ring.failed;
+    mutexUnlock(&NXT->ring.lock);
+    if (aborted) return false;
+    sourceClose(CUR);
+    g_cur ^= 1;
+    g_prep_state = PREP_NONE;
+    g_prep_id[0] = 0;
+    return true;
 }
 
 // What plays when this track ends by itself, without moving to it. false: nothing, or not
@@ -962,6 +1026,7 @@ static int playLoop(u32 generation)
 {
     static int16_t mix[MIX_FRAMES * 2], inc[MIX_FRAMES * 2];
     bool fading = false;
+    int recheck = 0;
     double fade_total = 0, fade_done = 0;  // frames
     for (;;) {
         if (g_generation != generation || !g_running) return 0;
@@ -978,7 +1043,7 @@ static int playLoop(u32 generation)
                 sourceClose(a);
                 g_cur ^= 1;
                 a = CUR;
-                fading = false;
+                fading = g_fading = false;
             }
             if (g_prep_state == PREP_FAILED) prepCancel();  // may be worth trying again later
             LOG("player: seek to %.1f s", seek);
@@ -1000,7 +1065,23 @@ static int playLoop(u32 generation)
             continue;
         }
         double t = sourceTime(a), dur = a->duration;
-        if (!fading && (gapless || xf) && g_prep_state == PREP_NONE && dur > 0 && t > dur - xf - 20) {
+        if (!fading && g_prep_state != PREP_WORKING && g_prep_state != PREP_NONE && ++recheck >= 64) {
+            // The queue changed since the next track was opened: open the new one instead.
+            recheck = 0;
+            Item next;
+            mutexLock(&g_lock);
+            bool have = peekNextLocked(&next);
+            mutexUnlock(&g_lock);
+            if (have && strcmp(next.id, g_prep_id) != 0) {
+                LOG("player: next track is now %s", next.title);
+                prepCancel();
+            }
+        }
+        mutexLock(&g_lock);
+        bool early = g_repeat != REPEAT_ONE;  // (repeating one track: it is already here)
+        mutexUnlock(&g_lock);
+        if (!fading && g_prep_state == PREP_NONE && dur > 0 &&
+            ((early && t > PRELOAD_S) || ((gapless || xf) && t > dur - xf - 20))) {
             Item next;
             mutexLock(&g_lock);
             bool have = peekNextLocked(&next);
@@ -1010,7 +1091,7 @@ static int playLoop(u32 generation)
         }
         if (xf && !fading && g_prep_state == PREP_READY && dur > 2 * xf && t >= dur - xf && !albumRun(a, b) &&
             beginNext("crossfade")) {
-            fading = true;
+            fading = g_fading = true;
             fade_total = fmax((dur - t) * g_out_rate, g_out_rate * 0.5);
             fade_done = 0;
         }
@@ -1053,14 +1134,14 @@ static int playLoop(u32 generation)
         if (fading && fade_done >= fade_total) {
             sourceClose(a);
             g_cur ^= 1;
-            fading = false;
+            fading = g_fading = false;
             continue;
         }
         if (n == 0 && a->eof) {
             submitFill();
             if (a->ring.failed) return -1;
             while (g_prep_state == PREP_WORKING && g_generation == generation && g_running) svcSleepThread(10000000ull);
-            if (g_prep_state == PREP_READY && beginNext("gapless")) {
+            if ((gapless || xf) && g_prep_state == PREP_READY && beginNext("gapless")) {
                 sourceClose(a);
                 g_cur ^= 1;
                 continue;
@@ -1070,6 +1151,7 @@ static int playLoop(u32 generation)
     }
 }
 
+static void playIndexRun(u32 generation);
 static void playIndex(int index, u32 generation)
 {
     Item track;
@@ -1103,8 +1185,22 @@ static void playIndex(int index, u32 generation)
     mutexUnlock(&g_lock);
 
     LOG("player: [%s%d/%d] %s - %s", g_play_uq ? "queue, " : "", index + 1, g_queue_count, track.title, track.subtitle);
-    prepCancel();
+    g_fading = false;
     if (!keep) flushAudio();  // after a track ends by itself its last moments still play
+    if (resume <= 0 && prepTake(track.id, generation)) {  // opened early: it starts now
+        Source *s = CUR;
+        s->track = track;
+        LOG("player: %s was ready", track.title);
+        publishFormat(s);
+        meterReset();
+        mutexLock(&g_lock);
+        if (g_status.state == PLAYER_LOADING) g_status.state = PLAYER_PLAYING;
+        g_status.duration = s->duration > 0 ? s->duration : track.duration;
+        mutexUnlock(&g_lock);
+        playIndexRun(generation);
+        return;
+    }
+    prepCancel();
     Source *s = CUR;
     sourceClose(s);
     tidalStreamFree(&s->stream);
@@ -1135,9 +1231,18 @@ static void playIndex(int index, u32 generation)
     if (resume > 0 && g_seek_to < 0) g_seek_to = resume;
     if (g_status.state == PLAYER_LOADING) g_status.state = PLAYER_PLAYING;
     mutexUnlock(&g_lock);
+    playIndexRun(generation);
+}
+
+// Plays the track now in CUR, then moves on (or stops) when it ends.
+static void playIndexRun(u32 generation)
+{
     int ended = playLoop(generation);
     sourceClose(CUR);
-    prepCancel();
+    // The next track stays open for the next load to take (Next pressed), unless it was
+    // already playing in a crossfade or this one failed.
+    if (g_fading || ended != 0) prepCancel();
+    g_fading = false;
     if (ended == 1 && g_generation == generation) {
         LOG("player: track ended at %.1f s", g_status.position);
         mutexLock(&g_lock);
@@ -1180,6 +1285,7 @@ static void playerMain(void *arg)
 
 bool playerInit(void)
 {
+    LINKED(return true);
     mutexInit(&g_lock);
     condvarInit(&g_idle);
     mutexInit(&g_tap_lock);
@@ -1220,6 +1326,7 @@ bool playerInit(void)
 
 void playerExit(void)
 {
+    LINKED(linkClose(); return);
     if (g_running) {
         g_running = false;
         g_generation++;
@@ -1244,17 +1351,21 @@ void playerExit(void)
 }
 
 // Stops what plays now: the download ends and the decoder sees the new generation.
+void playerUndoDrop(void);
 static void interruptLocked(void)
 {
     g_generation++;
     g_keep_tail = false;
     g_restored = false;
-    ringAbort(&g_src[0].ring);
-    ringAbort(&g_src[1].ring);
+    // The track opened early keeps downloading (Next may start it at once), unless it is
+    // playing already in a crossfade.
+    ringAbort(&CUR->ring);
+    if (g_fading) ringAbort(&NXT->ring);
 }
 
 void playerPlayList(const Item *items, int count, int start)
 {
+    LINKED(lcall(LF_PLAYLIST, start, 0, 0, 0, NULL, items, count, NULL); return);
     mutexLock(&g_lock);
     free(g_queue);
     g_queue = malloc(sizeof(Item) * (size_t)(count > 0 ? count : 1));
@@ -1277,6 +1388,7 @@ void playerPlayList(const Item *items, int count, int start)
 
 void playerToggle(void)
 {
+    LINKED(L0(LF_TOGGLE); return);
     mutexLock(&g_lock);
     if (g_restored) {  // the track from the last run opens now, at its place
         g_resume_at = g_status.position;
@@ -1299,6 +1411,7 @@ void playerToggle(void)
 
 void playerNext(void)
 {
+    LINKED(L0(LF_NEXT); return);
     mutexLock(&g_lock);
     if (advanceLocked(true)) {
         g_command = CMD_LOAD;
@@ -1311,6 +1424,7 @@ void playerNext(void)
 
 void playerPrev(void)
 {
+    LINKED(L0(LF_PREV); return);
     mutexLock(&g_lock);
     if (g_status.position < 3.0 && g_play_uq && g_order_count) {
         // Back from a queued track: it goes back to the front of the queue, and the
@@ -1341,6 +1455,7 @@ void playerPrev(void)
 
 void playerStop(void)
 {
+    LINKED(L0(LF_STOP); return);
     mutexLock(&g_lock);
     g_command = CMD_NONE;
     g_status.state = PLAYER_STOPPED;
@@ -1354,7 +1469,10 @@ void playerStop(void)
 
 void playerResetAccount(void)
 {
+    LINKED(g_link_reset = true; L0(LF_RESET); return);
     playerStop();
+    prepCancel();  // (the player thread is idle now)
+    playerUndoDrop();
     mutexLock(&g_lock);
     free(g_queue);
     free(g_order);
@@ -1373,6 +1491,7 @@ void playerResetAccount(void)
 
 void playerSeek(double seconds)
 {
+    LINKED(lcall(LF_SEEK, 0, 0, 0, seconds, NULL, NULL, 0, NULL); return);
     mutexLock(&g_lock);
     if (g_status.state == PLAYER_PLAYING || g_status.state == PLAYER_PAUSED) {
         if (seconds < 0) seconds = 0;
@@ -1386,6 +1505,7 @@ void playerSeek(double seconds)
 
 void playerSetQuality(const char *quality)
 {
+    LINKED(lcall(LF_QUALITY, 0, 0, 0, 0, quality, NULL, 0, NULL); return);
     mutexLock(&g_lock);
     snprintf(g_quality, sizeof g_quality, "%s", quality);
     mutexUnlock(&g_lock);
@@ -1393,6 +1513,7 @@ void playerSetQuality(const char *quality)
 
 void playerSetShuffle(bool on)
 {
+    LINKED(lcall(LF_SHUFFLE, on, 0, 0, 0, NULL, NULL, 0, NULL); return);
     mutexLock(&g_lock);
     g_shuffle = on;
     bool playing = g_status.state != PLAYER_STOPPED || g_status.track.id[0];
@@ -1405,6 +1526,7 @@ void playerSetShuffle(bool on)
 
 void playerSetGapless(bool on)
 {
+    LINKED(lcall(LF_GAPLESS, on, 0, 0, 0, NULL, NULL, 0, NULL); return);
     mutexLock(&g_lock);
     g_gapless = on;
     mutexUnlock(&g_lock);
@@ -1412,6 +1534,7 @@ void playerSetGapless(bool on)
 
 void playerSetCrossfade(int seconds)
 {
+    LINKED(lcall(LF_XFADE, seconds, 0, 0, 0, NULL, NULL, 0, NULL); return);
     mutexLock(&g_lock);
     g_crossfade = seconds < 0 ? 0 : seconds > 12 ? 12 : seconds;
     mutexUnlock(&g_lock);
@@ -1419,6 +1542,7 @@ void playerSetCrossfade(int seconds)
 
 void playerSetRepeat(int mode)
 {
+    LINKED(lcall(LF_REPEAT, mode, 0, 0, 0, NULL, NULL, 0, NULL); return);
     mutexLock(&g_lock);
     g_repeat = mode;
     g_status.repeat = mode;
@@ -1427,6 +1551,7 @@ void playerSetRepeat(int mode)
 
 void playerSetNormalise(int mode)
 {
+    LINKED(lcall(LF_NORM, mode, 0, 0, 0, NULL, NULL, 0, NULL); return);
     mutexLock(&g_lock);
     g_norm = mode;
     CUR->gain = computeGain(&CUR->stream);  // takes effect on the track playing now
@@ -1435,6 +1560,7 @@ void playerSetNormalise(int mode)
 
 void playerSetContextName(const char *name)
 {
+    LINKED(lcall(LF_CONTEXT, 0, 0, 0, 0, name, NULL, 0, NULL); return);
     mutexLock(&g_lock);
     snprintf(g_status.context, sizeof g_status.context, "%s", name ? name : "");
     mutexUnlock(&g_lock);
@@ -1442,6 +1568,7 @@ void playerSetContextName(const char *name)
 
 int playerQueueAdd(const Item *items, int count, bool next)
 {
+    LINKED(return lcall(LF_QADD, next, 0, 0, 0, NULL, items, count, NULL));
     Item *keep = malloc(sizeof(Item) * (size_t)(count > 0 ? count : 1));
     int n = 0;
     for (int i = 0; keep && i < count; i++)
@@ -1461,8 +1588,27 @@ static int upcomingLocked(void)
     return n > 0 && g_order ? n : 0;
 }
 
+// Changes when anything in the queue does (the background player sends it to the app then).
+unsigned playerQueueHash(void)
+{
+    mutexLock(&g_lock);
+    unsigned h = 2166136261u;
+#define MIX(v) (h = (h ^ (unsigned)(v)) * 16777619u)
+    MIX(g_pos), MIX(g_order_count), MIX(g_queue_count), MIX(g_uq_count), MIX(g_play_uq);
+    MIX((uintptr_t)g_queue), MIX((uintptr_t)g_uq);
+    for (int i = g_pos + 1; g_order && i < g_order_count; i++) MIX(g_order[i]);
+    for (int i = 0; i < g_uq_count; i++)
+        for (const char *c = g_uq[i].id; *c; c++) MIX(*c);
+    for (int i = g_pos + 1; g_order && g_queue && i < g_order_count && i < g_pos + 4; i++)
+        for (const char *c = g_queue[g_order[i]].id; *c; c++) MIX(*c);
+#undef MIX
+    mutexUnlock(&g_lock);
+    return h;
+}
+
 int playerQueueItems(int section, int offset, Item *out, int max)
 {
+    LINKED(return linkQueueItems(section, offset, out, max));
     mutexLock(&g_lock);
     int total = section == QUEUE_USER ? g_uq_count : upcomingLocked();
     for (int i = 0; i < max && offset + i < total; i++) {
@@ -1475,6 +1621,7 @@ int playerQueueItems(int section, int offset, Item *out, int max)
 
 void playerQueueJump(int section, int index)
 {
+    LINKED(lcall(LF_QJUMP, section, index, 0, 0, NULL, NULL, 0, NULL); return);
     mutexLock(&g_lock);
     bool go = false;
     if (section == QUEUE_USER && index >= 0 && index < g_uq_count) {
@@ -1512,15 +1659,103 @@ static void queueRemoveLocked(int section, int index)
     }
 }
 
+// ---- Undo: the queue as it was before the last remove or clear.
+static struct {
+    bool have;
+    Item *queue, *uq;
+    int *order;
+    int queue_count, order_count, uq_count, pos, index;
+    bool play_uq;
+    char track[64];  // what was playing; the undo is only good while it still is
+} g_undo;
+
+void playerUndoDrop(void)
+{
+    LINKED(L0(LF_UNDODROP); return);
+    mutexLock(&g_lock);
+    free(g_undo.queue);
+    free(g_undo.uq);
+    free(g_undo.order);
+    memset(&g_undo, 0, sizeof g_undo);
+    mutexUnlock(&g_lock);
+}
+
+static void undoSaveLocked(void)
+{
+    free(g_undo.queue);
+    free(g_undo.uq);
+    free(g_undo.order);
+    memset(&g_undo, 0, sizeof g_undo);
+    g_undo.queue = malloc(sizeof(Item) * (size_t)(g_queue_count + 1));
+    g_undo.uq = malloc(sizeof(Item) * (size_t)(g_uq_count + 1));
+    g_undo.order = malloc(sizeof(int) * (size_t)(g_order_count + 1));
+    if (!g_undo.queue || !g_undo.uq || !g_undo.order) return;
+    if (g_queue) memcpy(g_undo.queue, g_queue, sizeof(Item) * (size_t)g_queue_count);
+    if (g_uq) memcpy(g_undo.uq, g_uq, sizeof(Item) * (size_t)g_uq_count);
+    if (g_order) memcpy(g_undo.order, g_order, sizeof(int) * (size_t)g_order_count);
+    g_undo.queue_count = g_queue_count;
+    g_undo.order_count = g_order_count;
+    g_undo.uq_count = g_uq_count;
+    g_undo.pos = g_pos;
+    g_undo.index = g_index;
+    g_undo.play_uq = g_play_uq;
+    snprintf(g_undo.track, sizeof g_undo.track, "%s", g_status.track.id);
+    g_undo.have = true;
+}
+
+bool playerQueueUndo(void)
+{
+    LINKED(return L0(LF_QUNDO) != 0);
+    mutexLock(&g_lock);
+    bool ok = g_undo.have && strcmp(g_undo.track, g_status.track.id) == 0 && g_undo.play_uq == g_play_uq &&
+              (g_play_uq || g_undo.index < g_undo.queue_count);
+    if (ok && g_undo.uq_count > g_uq_cap) {
+        Item *m = realloc(g_uq, sizeof(Item) * (size_t)g_undo.uq_count);
+        if (m) g_uq = m, g_uq_cap = g_undo.uq_count;
+        else ok = false;
+    }
+    if (ok) {
+        free(g_queue);
+        free(g_order);
+        g_queue = g_undo.queue;
+        g_order = g_undo.order;
+        g_queue_count = g_undo.queue_count;
+        g_order_count = g_undo.order_count;
+        g_pos = g_undo.pos;
+        g_index = g_undo.index;
+        memcpy(g_uq, g_undo.uq, sizeof(Item) * (size_t)g_undo.uq_count);
+        g_uq_count = g_undo.uq_count;
+        free(g_undo.uq);
+        memset(&g_undo, 0, sizeof g_undo);
+        g_status.count = g_queue_count;
+        uqStatusLocked();
+    }
+    mutexUnlock(&g_lock);
+    LOG("player: undo %s", ok ? "done" : "not possible");
+    return ok;
+}
+
+bool playerPeekNext(Item *out)
+{
+    LINKED(return lcall(LF_PEEK, 0, 0, 0, 0, NULL, NULL, 0, out) != 0);
+    mutexLock(&g_lock);
+    bool ok = peekNextLocked(out);
+    mutexUnlock(&g_lock);
+    return ok;
+}
+
 void playerQueueRemove(int section, int index)
 {
+    LINKED(lcall(LF_QREMOVE, section, index, 0, 0, NULL, NULL, 0, NULL); return);
     mutexLock(&g_lock);
+    undoSaveLocked();
     queueRemoveLocked(section, index);
     mutexUnlock(&g_lock);
 }
 
 bool playerQueueNext(int section, int index, const char *id)
 {
+    LINKED(return lcall(LF_QNEXT, section, index, 0, 0, id, NULL, 0, NULL) != 0);
     mutexLock(&g_lock);
     bool moved = false;
     if (index >= 0 && section == QUEUE_USER && index < g_uq_count && !strcmp(g_uq[index].id, id)) {
@@ -1541,6 +1776,7 @@ bool playerQueueNext(int section, int index, const char *id)
 
 void playerQueueMove(int section, int index, int dir)
 {
+    LINKED(lcall(LF_QMOVE, section, index, dir, 0, NULL, NULL, 0, NULL); return);
     mutexLock(&g_lock);
     int to = index + dir;
     if (section == QUEUE_USER && index >= 0 && index < g_uq_count && to >= 0 && to < g_uq_count) {
@@ -1565,7 +1801,9 @@ void playerQueueMove(int section, int index, int dir)
 
 void playerQueueClear(void)
 {
+    LINKED(L0(LF_QCLEAR); return);
     mutexLock(&g_lock);
+    undoSaveLocked();
     uqRemoveLocked(0, g_uq_count);
     // The rest of the list too; the track playing carries on (a next track opened early
     // for gapless no longer matches, so it is dropped).
@@ -1610,6 +1848,7 @@ typedef struct {
 
 void playerSave(const char *path)
 {
+    LINKED(lcall(LF_SAVE, 0, 0, 0, 0, path, NULL, 0, NULL); return);
     mutexLock(&g_lock);
     SaveHead h = {.magic = SAVE_MAGIC, .version = 1, .item_size = sizeof(Item)};
     h.queue_count = g_queue_count;
@@ -1641,6 +1880,11 @@ void playerSave(const char *path)
 
 bool playerRestore(const char *path)
 {
+    LINKED(  // at start the plugin is already playing what it has: that stays
+        PlayerStatus st; linkStatus(&st);
+        if (!g_link_reset && (st.track.id[0] || st.count)) return true;
+        g_link_reset = false;
+        return lcall(LF_RESTORE, 0, 0, 0, 0, path, NULL, 0, NULL) != 0);
     FILE *f = fopen(path, "rb");
     if (!f) return false;
     SaveHead h;
@@ -1700,6 +1944,7 @@ bool playerRestore(const char *path)
 
 void playerStatus(PlayerStatus *out)
 {
+    LINKED(linkStatus(out); return);
     mutexLock(&g_lock);
     *out = g_status;
     mutexUnlock(&g_lock);
@@ -1712,6 +1957,7 @@ void playerStatus(PlayerStatus *out)
 // hi-res can reach HDMI. Doesn't touch the session the player uses.
 void playerProbeAudio(void)
 {
+    LINKED(return);
     char names[8 * 0x100] = {0};
     u32 count = 0;
     Result rc = audoutListAudioOuts(names, 8, &count);

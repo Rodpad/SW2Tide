@@ -125,6 +125,55 @@ static uint64_t keyByName(const char *s, size_t n)
     return 0;
 }
 
+// A scripted touch: /touch?path=x,y,ms;x,y,ms;... (screen pixels, 1280x720). The finger moves in a
+// straight line to each point over its ms, and lifts after the last.
+#define TOUCH_PTS 32
+static struct { int x, y, ms; } g_tp[TOUCH_PTS];
+static int g_tp_n;
+static u64 g_tp_t0;
+bool harnessTouch(int *x, int *y)
+{
+    mutexLock(&g_lock);
+    bool on = false;
+    if (g_tp_n) {
+        u64 ms = armTicksToNs(armGetSystemTick() - g_tp_t0) / 1000000ull, at = 0;
+        for (int i = 0; i < g_tp_n; i++) {
+            if (ms < at + (u64)g_tp[i].ms) {
+                int px = i ? g_tp[i - 1].x : g_tp[0].x, py = i ? g_tp[i - 1].y : g_tp[0].y;
+                float f = g_tp[i].ms ? (float)(ms - at) / g_tp[i].ms : 1.f;
+                *x = px + (int)((g_tp[i].x - px) * f);
+                *y = py + (int)((g_tp[i].y - py) * f);
+                on = true;
+                break;
+            }
+            at += (u64)g_tp[i].ms;
+        }
+        if (!on) g_tp_n = 0;
+    }
+    mutexUnlock(&g_lock);
+    return on;
+}
+
+static void replyText(int fd, int status, const char *text);
+static bool queryParam(const char *query, const char *name, char *out, size_t size);
+static void handleTouchPath(int fd, const char *query)
+{
+    char path[600] = "";
+    queryParam(query, "path", path, sizeof path);
+    mutexLock(&g_lock);
+    g_tp_n = 0;
+    for (char *p = path; *p && g_tp_n < TOUCH_PTS;) {
+        int x, y, ms, used = 0;
+        if (sscanf(p, "%d,%d,%d%n", &x, &y, &ms, &used) != 3) break;
+        g_tp[g_tp_n++] = (typeof(g_tp[0])){x, y, ms};
+        p += used;
+        if (*p == ';') p++;
+    }
+    g_tp_t0 = armGetSystemTick();
+    mutexUnlock(&g_lock);
+    replyText(fd, 200, g_tp_n ? "ok\n" : "path=x,y,ms;x,y,ms\n");
+}
+
 uint64_t harnessHeldButtons(void)
 {
     u64 now = armGetSystemTick();
@@ -476,6 +525,8 @@ static void handleClient(int fd)
         handleLog(fd, query);
     } else if (strcmp(target, "/shot") == 0) {
         handleShot(fd);
+    } else if (strcmp(target, "/touch") == 0) {
+        handleTouchPath(fd, query);
     } else if (strcmp(target, "/input") == 0) {
         handleInput(fd, query);
     } else if (strcmp(target, "/text") == 0) {

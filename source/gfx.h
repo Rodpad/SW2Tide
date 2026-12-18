@@ -47,6 +47,8 @@ void gfxClear(uint32_t color);
 void gfxSetPanelNoise(int slot, uint32_t color, int amount);
 void gfxRect(int x, int y, int w, int h, uint32_t color);
 void gfxRectAlpha(int x, int y, int w, int h, uint32_t color, int alpha);
+// Vertical fade of one colour, opacity a0 at the top to a1 at the bottom (0..255), per pixel row, dithered.
+void gfxFadeRect(int x, int y, int w, int h, uint32_t color, float a0, float a1);
 void gfxRoundRect(int x, int y, int w, int h, int r, uint32_t color);
 
 void gfxTri(int x0, int y0, int x1, int y1, int x2, int y2, uint32_t color);
@@ -73,6 +75,7 @@ int gfxTextFitF(int x, float y, int px, int font, uint32_t color, const char *ut
 int gfxTextWidth(int px, int font, const char *utf8);
 // Text whose capital letters sit centred in the box from y to y+h, starting at x.
 int gfxTextV(int x, int y, int h, int px, int font, uint32_t color, const char *utf8);
+int gfxTextFitV(int x, int y, int h, int px, int font, uint32_t color, const char *utf8, int max_w);
 // Text centred both ways in the box.
 int gfxTextC(int x, int y, int w, int h, int px, int font, uint32_t color, const char *utf8);
 
@@ -114,6 +117,16 @@ bool gfxTextSpriteMake(GfxTextSprite *t, int px, int font, const char *utf8);
 // x, y: the text's top left, as for gfxText. alpha scales both; shadow (0-255) is its strength.
 void gfxTextSpriteDraw(const GfxTextSprite *t, int x, int y, uint32_t color, int alpha, int shadow);
 void gfxTextSpriteFree(GfxTextSprite *t);
+
+// Patches: for pictures that build on the last frame (trails), what overlays covered.
+// Between gfxPatchBegin and gfxPatchEnd, text sprites, layers and gfxPatchSave keep the pixels
+// they draw over; gfxPatchRestore (next frame, before the picture is drawn) puts them back, so
+// overlays don't smear into the trails. gfxPatchDrop forgets them.
+void gfxPatchBegin(void);
+void gfxPatchEnd(void);
+void gfxPatchSave(int x, int y, int w, int h);
+void gfxPatchRestore(void);
+void gfxPatchDrop(void);
 // The same for a filled polygon: points in layout pixels from the top left of a bw x bh box;
 // draw it with gfxTextSpriteDraw at the box's top left. Its shadow is centred under it.
 bool gfxPolySpriteMake(GfxTextSprite *t, const float *px, const float *py, int n, float bw, float bh);

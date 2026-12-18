@@ -101,6 +101,7 @@ static int compare(const void *pa, const void *pb)
     case SORT_ALBUM: c = textCmp(a->album, b->album); break;
     case SORT_DURATION: c = CMP_NUM(a->duration, b->duration); break;
     case SORT_RELEASED: c = -CMP_NUM(a->released, b->released); break;
+    case SORT_POPULAR: c = -CMP_NUM(a->popularity, b->popularity); break;
     default: break;
     }
     if (!c) c = CMP_NUM(a->order, b->order);
@@ -112,7 +113,10 @@ void sortItems(Item *items, int n, SortKey key, bool reversed)
     if (n < 2) return;
     if (key == SORT_PLAYED)
         for (int i = 0; i < n; i++) items[i].played = historyGet(items[i].id);
+    static Mutex lock;  // the phone remote sorts on its own thread too
+    mutexLock(&lock);
     g_key = key;
     g_dir = reversed ? -1 : 1;
     qsort(items, (size_t)n, sizeof *items, compare);
+    mutexUnlock(&lock);
 }

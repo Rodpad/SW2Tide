@@ -1,4 +1,7 @@
 #include "eq.h"
+#ifndef SW2_PLUGIN
+#include "link.h"
+#endif
 
 #include <switch.h>
 #include <math.h>
@@ -27,6 +30,14 @@ static float g_z[EQ_BANDS][2][2];  // per band, per channel: transposed direct f
 
 void eqSet(const float *gains_db, bool on)
 {
+#ifndef SW2_PLUGIN
+    if (linkOn()) {  // the background player plays: its equaliser
+        LinkCall c = {.fn = LF_EQ, .a = on};
+        for (int i = 0; i < EQ_BANDS; i++) c.f[i] = gains_db[i];
+        linkCall(&c, NULL, NULL);
+        return;
+    }
+#endif
     mutexLock(&g_lock);
     for (int i = 0; i < EQ_BANDS; i++) {
         float g = gains_db[i];

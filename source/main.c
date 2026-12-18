@@ -2,6 +2,7 @@
 #include <switch.h>
 #include <math.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -21,6 +22,9 @@
 #include "vis.h"
 #include "ambient.h"
 #include "updater.h"
+#include "remote.h"
+#include "bgplugin.h"
+#include "link.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
@@ -29,7 +33,7 @@
 #include "stb_image.h"
 
 #ifndef APP_VERSION
-#define APP_VERSION "0.81"
+#define APP_VERSION "0.90"
 #endif
 #define VERSION_STRING APP_VERSION " (" __DATE__ " " __TIME__ ")"
 
@@ -217,7 +221,10 @@ static void workerMain(void *arg)
         case JOB_FAV_ARTISTS: tidalFavoriteArtists(&list); break;
         case JOB_MIXES: tidalMyMixes(&list); break;
         case JOB_MIX: tidalMixTracks(job.arg, &list); break;
-        case JOB_RADIO: tidalTrackRadio(job.arg, &list); break;
+        case JOB_RADIO:  // "a:<id>" is an artist's radio, else a track's
+            if (!strncmp(job.arg, "a:", 2)) tidalArtistRadio(job.arg + 2, &list);
+            else tidalTrackRadio(job.arg, &list);
+            break;
         case JOB_HOME:
             syncProfile();
             tidalHome(atoi(job.arg), &list);
@@ -259,7 +266,7 @@ static void submit(JobKind kind, const char *arg, int view)
 enum { TEXT_BIO, TEXT_CREDITS };  // text pages: an artist's bio, an album's credits
 typedef enum { DO_FAV_LOAD, DO_FAV, DO_MY_PL, DO_PL_ADD, DO_TEXT, DO_PL_EDIT } DoKind;
 // DO_PL_EDIT ops, on the user's own playlists.
-enum { PLE_REMOVE, PLE_MOVE, PLE_RENAME, PLE_DELETE };
+enum { PLE_REMOVE, PLE_MOVE, PLE_RENAME, PLE_DELETE, PLE_INSERT };  // PLE_INSERT: undoes the last remove
 typedef struct {
     DoKind kind;
     Item item;          // DO_FAV, DO_PL_ADD: what to like / add
@@ -346,9 +353,21 @@ static void doMain(void *arg)
         case DO_PL_EDIT: {
             bool ok = false;
             const char *what = "";
+            // The last track removed and where it was in TIDAL's list, for PLE_INSERT.
+            static char rm_pl[64], rm_id[24];
+            static int rm_at = -1;
             if (j.op == PLE_REMOVE) {
-                ok = tidalPlaylistRemove(j.pl, j.pos, j.item.id, err, sizeof err), what = "remove it";
-                if (ok) snprintf(msg, sizeof msg, "Removed %s", j.item.title);
+                int at = -1;
+                ok = tidalPlaylistRemove(j.pl, j.pos, j.item.id, &at, err, sizeof err), what = "remove it";
+                rm_at = ok ? at : -1;
+                snprintf(rm_pl, sizeof rm_pl, "%s", j.pl);
+                snprintf(rm_id, sizeof rm_id, "%s", j.item.id);
+            } else if (j.op == PLE_INSERT) {
+                what = "put it back";
+                if (rm_at < 0 || strcmp(rm_pl, j.pl) || strcmp(rm_id, j.item.id)) snprintf(err, sizeof err, "it wasn't removed");
+                else ok = tidalPlaylistInsert(j.pl, j.item.id, rm_at, err, sizeof err);
+                if (ok) snprintf(msg, sizeof msg, "%s is back", j.item.title);
+                rm_at = -1;
             } else if (j.op == PLE_MOVE) {
                 ok = tidalPlaylistMove(j.pl, j.pos, j.item.id, j.dir, err, sizeof err), what = "move it";
             } else if (j.op == PLE_RENAME) {
@@ -359,7 +378,7 @@ static void doMain(void *arg)
                 if (ok) snprintf(msg, sizeof msg, "Deleted %s", j.item.title);
             }
             if (!ok) snprintf(msg, sizeof msg, "Couldn't %s: %s. Open the playlist again to see it as it is.", what, err);
-            if (!ok || j.op != PLE_MOVE) doSay(msg);
+            if (!ok || (j.op != PLE_MOVE && j.op != PLE_REMOVE)) doSay(msg);  // (a remove offered undo itself)
             if (j.op == PLE_RENAME || j.op == PLE_DELETE) {  // the list again, as TIDAL has it now
                 ItemList l = {0};
                 bool lok = tidalMyPlaylists(&l);
@@ -389,12 +408,12 @@ static void doMain(void *arg)
             const char *where = j.item.kind == ITEM_TRACK ? "My Tracks" : j.item.kind == ITEM_ALBUM ? "My Albums"
                               : j.item.kind == ITEM_ARTIST ? "My Artists" : "My Playlists";
             if (tidalSetFav(j.item.kind, j.item.id, j.on, err, sizeof err)) {
-                snprintf(msg, sizeof msg, j.on ? "Added to %s" : "Removed from %s", where);
+                snprintf(msg, sizeof msg, j.on ? "Added to %s" : "", where);  // (an unlike offered undo itself)
             } else {
                 tidalFavMark(j.item.kind, j.item.id, !j.on);  // the heart goes back
                 snprintf(msg, sizeof msg, "Couldn't %s: %s", j.on ? "like it" : "unlike it", err);
             }
-            doSay(msg);
+            if (msg[0]) doSay(msg);
             break;
         }
         case DO_PL_ADD: {
@@ -454,6 +473,9 @@ static bool ownPlaylist(const char *id)
     return own;
 }
 
+enum { UNDO_NONE, UNDO_QUEUE, UNDO_LIKE, UNDO_PL };
+static void undoOffer(int kind, const Item *it, const char *msg);
+
 // Likes or unlikes a track, album or playlist: the heart changes now, TIDAL is told in the background.
 static void likeToggle(const Item *it)
 {
@@ -463,7 +485,13 @@ static void likeToggle(const Item *it)
     DoJob j = {.kind = DO_FAV, .on = on};
     j.item = *it;
     doPost(&j);
-    if (!on) favDropFromViews(it->kind, it->id);
+    if (!on) {
+        favDropFromViews(it->kind, it->id);
+        char m[200];
+        snprintf(m, sizeof m, "Removed from %s", it->kind == ITEM_TRACK ? "My Tracks" : it->kind == ITEM_ALBUM ? "My Albums"
+                                                  : it->kind == ITEM_ARTIST ? "My Artists" : "My Playlists");
+        undoOffer(UNDO_LIKE, it, m);
+    }
 }
 
 // ---------------------------------------------------------------- views
@@ -481,8 +509,10 @@ typedef struct {
     char cover[64];  // album / playlist: its artwork, shown by the title
     char sub[160];   // album: artist and year, under the title
     bool autoplay;   // play it from the top as soon as it loads (track radio)
+    char want[24];   // the item to put the cursor on when it loads (the track a full-screen player came from)
 } View;
 static int albumTracks(const View *v);
+static const char *trackSubYear(const Item *t, char *buf, int n);
 
 // ---------------------------------------------------------------- sorting and settings
 
@@ -494,6 +524,9 @@ static int g_xfade_s = 6;  // crossfade seconds
 static const int XFADE_SECONDS[] = {1, 2, 4, 6, 8, 10, 12};
 #define XFADE_COUNT 7
 static bool g_vis_lyrics;  // the line being sung over the visualisers
+static bool g_remote_on = true;  // the phone remote (remote.c) serves its page
+static bool g_bg_on;  // the background player is installed
+static bool g_bg_play = true;  // it carries on playing when the app closes while playing
 // Sleep timer: the console sleeps this many minutes after the queue runs out (0 = off). Not
 // with autoqueue, which keeps the music going.
 static const int SLEEP_MINUTES[] = {0, 15, 30, 60};
@@ -506,17 +539,17 @@ static int g_sleep_min;
 // Last played only on the My pages: inside an album, playlist or mix it says little.
 static const SortKey SORTS[JOB_KINDS][MAX_SORTS + 1] = {
     [JOB_FAV_TRACKS] = {SORT_ADDED, SORT_PLAYED, SORT_TITLE, SORT_ARTIST, SORT_ALBUM, SORT_DURATION, SORT_RELEASED,
-                        SORT_KEYS},
-    [JOB_FAV_ALBUMS] = {SORT_ADDED, SORT_PLAYED, SORT_TITLE, SORT_ARTIST, SORT_RELEASED, SORT_KEYS},
+                        SORT_POPULAR, SORT_KEYS},
+    [JOB_FAV_ALBUMS] = {SORT_ADDED, SORT_PLAYED, SORT_TITLE, SORT_ARTIST, SORT_RELEASED, SORT_POPULAR, SORT_KEYS},
     [JOB_PLAYLISTS] = {SORT_PLAYED, SORT_UPDATED, SORT_ADDED, SORT_TITLE, SORT_ARTIST, SORT_KEYS},
-    [JOB_ALBUM] = {SORT_ORDER, SORT_TITLE, SORT_DURATION, SORT_KEYS},
-    [JOB_PLAYLIST] = {SORT_ORDER, SORT_TITLE, SORT_ARTIST, SORT_ALBUM, SORT_DURATION, SORT_RELEASED, SORT_KEYS},
-    [JOB_FAV_ARTISTS] = {SORT_ADDED, SORT_TITLE, SORT_KEYS},
+    [JOB_ALBUM] = {SORT_ORDER, SORT_TITLE, SORT_DURATION, SORT_POPULAR, SORT_KEYS},
+    [JOB_PLAYLIST] = {SORT_ORDER, SORT_TITLE, SORT_ARTIST, SORT_ALBUM, SORT_DURATION, SORT_RELEASED, SORT_POPULAR, SORT_KEYS},
+    [JOB_FAV_ARTISTS] = {SORT_ADDED, SORT_TITLE, SORT_POPULAR, SORT_KEYS},
     [JOB_MIXES] = {SORT_ORDER, SORT_PLAYED, SORT_TITLE, SORT_KEYS},
     // No sorting: an artist's page is grouped under row headers.
     [JOB_LOGIN_START] = {SORT_KEYS}, [JOB_LOGIN_POLL] = {SORT_KEYS}, [JOB_ARTIST] = {SORT_KEYS},
     [JOB_ARTIST_TOP] = {SORT_KEYS},
-    [JOB_SEARCH] = {SORT_ORDER, SORT_TITLE, SORT_ARTIST, SORT_RELEASED, SORT_KEYS},
+    [JOB_SEARCH] = {SORT_ORDER, SORT_TITLE, SORT_ARTIST, SORT_RELEASED, SORT_POPULAR, SORT_KEYS},
 };
 static int g_sort[JOB_KINDS];  // index into SORTS[kind]
 static bool g_sort_rev[JOB_KINDS];
@@ -541,14 +574,47 @@ static bool g_ss_on = true;
 static int g_ss_min = 5;
 static int g_ss_style = 1;  // Orbit: never sits still, made for OLED screens
 static const char *ssStyleName(int s) { return s >= SS_RANDOM ? "Random" : visStyleName(s); }
+// Visualiser shuffle: on the Visualiser screen, a new style every g_vshuf_min minutes, each style
+// once in a shuffled order before any repeats (then a new order). Picked as "Shuffle" in the
+// visualiser picker or on the phone (VIS_SHUFFLE), or with its switch in Settings.
+static const int VSHUF_MINUTES[] = {0, 1, 2, 3, 5, 10, 15, 30};  // 0: each new song
+#define VSHUF_MIN_COUNT ((int)(sizeof VSHUF_MINUTES / sizeof VSHUF_MINUTES[0]))
+#define VIS_SHUFFLE VIS_STYLES
+static bool g_vshuf_on;
+static int g_vshuf_min = 5;
+static int g_vshuf_order[VIS_STYLES], g_vshuf_pos;
+static float g_vshuf_t;  // seconds the current style has been showing
+static const char *g_vis_pick_names[VIS_STYLES + 1];  // the styles, then Shuffle (for the phone)
 static float g_eq[EQ_BANDS];
 static bool g_eq_on;
-// One equaliser for handheld (0) and one for docked (1); g_eq / g_eq_on are the one in use, for
-// g_eqm_cur. Both start off ("None").
+// One equaliser for handheld (0), one for docked (1) and one for headphones (2: the 3.5mm jack,
+// USB or Bluetooth audio, in either mode); g_eq / g_eq_on are the one in use, for g_eqm_cur.
+// All start off ("None").
+#define EQ_SLOTS 3
 typedef struct { bool on; float db[EQ_BANDS]; } EqSlot;
-static EqSlot g_eqm[2];
+static EqSlot g_eqm[EQ_SLOTS];
 static int g_eqm_cur;
-static int eqModeNow(void) { return appletGetOperationMode() == AppletOperationMode_Handheld ? 0 : 1; }
+static const char *const EQ_SLOT_LABEL[EQ_SLOTS] = {"Handheld", "Docked", "Headphones"};
+static const char *const EQ_SLOT_KEY[EQ_SLOTS] = {"eq_hand", "eq_dock", "eq_phones"};
+// Which output the console is sending sound to (audctl); headphones win over the mode.
+static int eqModeNow(void)
+{
+    static bool tried, ok;
+    static int last_t = -1;
+    if (!tried) {
+        tried = true;
+        ok = R_SUCCEEDED(audctlInitialize());  // kept open for the app's life
+        if (!ok) LOG("eq: audctl not available: no headphones equaliser");
+    }
+    AudioTarget t = AudioTarget_Invalid;
+    if (ok && R_FAILED(audctlGetActiveOutputTarget(&t))) t = AudioTarget_Invalid;
+    if ((int)t != last_t) {
+        LOG("eq: audio output target %d", (int)t);
+        last_t = (int)t;
+    }
+    if (t == AudioTarget_Headphone || t == AudioTarget_UsbOutputDevice || t == AudioTarget_Bluetooth) return 2;
+    return appletGetOperationMode() == AppletOperationMode_Handheld ? 0 : 1;
+}
 static const char *eqSlotName(int m);
 static void eqSlotStore(void)  // the one in use, into its slot
 {
@@ -610,6 +676,8 @@ static struct {
 static int g_eq_saved_count;
 static bool g_settings_page;  // the Settings page is showing instead of a list
 static int g_set_sel;
+static bool g_set_tabs;    // Settings: the cursor is on the category tabs
+static int g_set_tab_sel;
 static int g_set_col;  // on the Equaliser row: 0 the on/off switch, 1 Edit
 static int g_head_sel = -1;   // header: Play (0), Shuffle Play (1), sort (2); -1 in the list
 static bool g_seek_grab;  // the position knob is picked up (A), moved with left/right
@@ -641,6 +709,7 @@ static const char *sortName(JobKind k, SortKey key)
     case SORT_ALBUM: return "Album";
     case SORT_DURATION: return "Length";
     case SORT_RELEASED: return "Release date";
+    case SORT_POPULAR: return "Popularity";
     default: return "";
     }
 }
@@ -651,6 +720,7 @@ static const char *sortDirName(SortKey key, bool rev)
     case SORT_ORDER: return rev ? "reversed" : "";
     case SORT_PLAYED: case SORT_ADDED: case SORT_UPDATED: case SORT_RELEASED: return rev ? "oldest" : "newest";
     case SORT_DURATION: return rev ? "longest" : "shortest";
+    case SORT_POPULAR: return rev ? "least popular" : "most popular";
     default: return rev ? "Z-A" : "A-Z";
     }
 }
@@ -684,13 +754,17 @@ static void saveSettings(void)
     json_object_set_new(o, "autoqueue", json_boolean(g_autoqueue));
     json_object_set_new(o, "gapless", json_boolean(g_gapless));
     json_object_set_new(o, "vis_lyrics", json_boolean(g_vis_lyrics));
+    json_object_set_new(o, "vis_shuffle", json_boolean(g_vshuf_on));
+    json_object_set_new(o, "vis_shuffle_min", json_integer(g_vshuf_min));
+    json_object_set_new(o, "remote", json_boolean(g_remote_on));
+    json_object_set_new(o, "bg_play", json_boolean(g_bg_play));
     json_object_set_new(o, "xfade_on", json_boolean(g_xfade_on));
     json_object_set_new(o, "xfade_s", json_integer(g_xfade_s));
     json_object_set_new(o, "sleep_min", json_integer(g_sleep_min));
-    for (int m = 0; m < 2; m++) {
+    for (int m = 0; m < EQ_SLOTS; m++) {
         json_t *db = json_array();
         for (int i = 0; i < EQ_BANDS; i++) json_array_append_new(db, json_real(g_eqm[m].db[i]));
-        json_object_set_new(o, m ? "eq_dock" : "eq_hand", json_pack("{s:b, s:o}", "on", g_eqm[m].on, "db", db));
+        json_object_set_new(o, EQ_SLOT_KEY[m], json_pack("{s:b, s:o}", "on", g_eqm[m].on, "db", db));
     }
     if (json_dump_file(o, g_settings_file, JSON_COMPACT) != 0) LOG("settings: couldn't save");
     json_decref(o);
@@ -712,6 +786,14 @@ static void loadSettings(void)
     g_autoqueue = !json_is_false(json_object_get(o, "autoqueue"));
     g_gapless = !json_is_false(json_object_get(o, "gapless"));
     g_vis_lyrics = json_is_true(json_object_get(o, "vis_lyrics"));
+    g_vshuf_on = json_is_true(json_object_get(o, "vis_shuffle"));
+    g_vshuf_min = 5;
+    for (int i = 0, vm = (int)json_integer_value(json_object_get(o, "vis_shuffle_min")); i < VSHUF_MIN_COUNT; i++)
+        if (VSHUF_MINUTES[i] == vm) g_vshuf_min = vm;
+    g_vshuf_pos = VIS_STYLES;  // a fresh order next time
+    g_remote_on = !json_is_false(json_object_get(o, "remote"));
+    g_bg_play = !json_is_false(json_object_get(o, "bg_play"));
+    remoteSetEnabled(g_remote_on);
     g_xfade_on = json_is_true(json_object_get(o, "xfade_on"));
     g_sleep_min = 0;
     for (int i = 0, sm = (int)json_integer_value(json_object_get(o, "sleep_min")); i < SLEEP_COUNT; i++)
@@ -732,9 +814,9 @@ static void loadSettings(void)
     json_t *eq = json_object_get(o, "eq");
     for (int i = 0; i < EQ_BANDS; i++) g_eq[i] = (float)json_number_value(json_array_get(eq, (size_t)i));
     g_eq_on = json_is_true(json_object_get(o, "eq_on"));
-    // Handheld and docked: their own, or (settings from before) off, with the bands there were.
-    for (int m = 0; m < 2; m++) {
-        json_t *e = json_object_get(o, m ? "eq_dock" : "eq_hand");
+    // Handheld, docked and headphones: their own, or (settings from before) off, with the bands there were.
+    for (int m = 0; m < EQ_SLOTS; m++) {
+        json_t *e = json_object_get(o, EQ_SLOT_KEY[m]);
         json_t *db = json_object_get(e, "db");
         g_eqm[m].on = json_is_true(json_object_get(e, "on"));
         for (int i = 0; i < EQ_BANDS; i++)
@@ -872,6 +954,24 @@ static void toast(const char *msg)
     LOG("ui: %s", msg);
 }
 
+// Undo: the toast after removing a track, clearing the queue or unliking says "ZR to undo" (or
+// "Tap to undo") for 6 seconds.
+static int g_undo;  // UNDO_ kind the toast can undo
+static Item g_undo_item;
+static char g_undo_pl[64];  // UNDO_PL: the playlist, and where the track was in its page
+static int g_undo_vi, g_undo_ord;
+static void undoOffer(int kind, const Item *it, const char *msg)
+{
+    char m[300];
+    snprintf(m, sizeof m, "%s  \xc2\xb7  %s to undo", msg, g_touch_last ? "Tap" : "ZR");
+    toast(m);
+    g_toast_at = armGetSystemTick();
+    g_toast_until = g_toast_at + armNsToTicks(6000000000ull);
+    g_undo = kind;
+    if (it) g_undo_item = *it;
+}
+static bool undoShowing(void) { return g_undo && armGetSystemTick() < g_toast_until; }
+
 // Sleep timer: once the queue has run out on its own, the console sleeps g_sleep_min minutes
 // after that (or after the last input, if later). Off while autoqueue is on.
 static u64 g_ss_last_input;  // (defined with the screensaver)
@@ -909,14 +1009,49 @@ static bool g_hold_fired;
 static u64 g_frame, g_hold_frame;
 
 // Popups: POP_ADD (Play next / Add to queue) and POP_QITEM (an entry on the Queue screen).
-enum { POP_NONE, POP_ADD, POP_QITEM, POP_CONFIRM };  // POP_CONFIRM: delete g_pop_item (a playlist)? or log out
+enum { POP_NONE, POP_ADD, POP_QITEM, POP_CONFIRM, POP_ACCOUNTS };  // POP_ACCOUNTS: Switch user  // POP_CONFIRM: delete g_pop_item (a playlist)? or log out
 static bool g_confirm_logout;  // POP_CONFIRM is for logging out
+static TidalAccount g_accts[6];   // POP_ACCOUNTS: accounts signed in before (Luke 18 Dec)
+static int g_acct_n;
+static volatile bool g_acct_switched;  // the main loop resets for the new account
+static volatile long long g_rx_switch;  // the phone page asked for this account
+static volatile int g_switch_result;   // tidalSwitchTo's answer, for the phone
+static bool g_confirm_bg;      // POP_CONFIRM offers the background player (asked once, Luke 17 Dec)
+#define BG_ASKED_FILE APP_DIR "/bg-asked"  // asked once: never again (Settings still has it)
 static bool g_login_from_settings;  // Switch user was chosen in Settings
 static int g_pop, g_pop_sel;
 static Item g_pop_item;
 static int g_pop_section, g_pop_index;
 static char g_pop_pl[64];  // POP_ADD on a track of the user's own playlist: that playlist, else ""
 static int g_pop_view, g_pop_vi;  // its view and the track's place in that view's list
+enum { MOVE_NONE, MOVE_QUEUE, MOVE_PL };
+static int g_move;                          // a track picked up with "Move" (see moveStart)
+static int g_move_sec, g_move_i, g_move_from, g_move_view, g_move_ord;
+static char g_move_pl[64], g_move_id[64];  // and the track's id: the queue shifts under it
+static void moveStart(int kind);
+// Move mode's animation, as in the web remote: rows ease to where they go, in slots (rows).
+#define MOVE_MAX 8192
+static float g_mv_off[MOVE_MAX];  // each row's offset from its own slot (the others make room)
+static float g_mv_lift;            // where the picked-up row is drawn, as a fractional slot
+static bool g_mv_touch;            // a finger is dragging it (nothing is moved until it lets go)
+static int g_mv_to;                // the slot it would be dropped in
+static float moveRowOff(int j)
+{
+    if (j < 0 || j >= MOVE_MAX) return 0;
+    float t = 0;
+    if (g_mv_touch) t = g_move_i < j && j <= g_mv_to ? -1.f : g_mv_to <= j && j < g_move_i ? 1.f : 0.f;
+    g_mv_off[j] += (t - g_mv_off[j]) * 0.3f;
+    if (fabsf(t - g_mv_off[j]) < 0.01f) g_mv_off[j] = t;
+    return g_mv_off[j];
+}
+static float moveLiftPos(void)
+{
+    if (!g_mv_touch) {
+        g_mv_lift += ((float)g_move_i - g_mv_lift) * 0.35f;
+        if (fabsf((float)g_move_i - g_mv_lift) < 0.01f) g_mv_lift = (float)g_move_i;
+    }
+    return g_mv_lift;
+}
 static bool g_pop_movable;        // the list is in the playlist's own order
 // An album or playlist being fetched to go into the queue.
 static u32 g_qadd_seq;
@@ -933,6 +1068,8 @@ static void drawBioPopup(View *v);
 static void drawHome(View *v);
 static bool g_bio_sel, g_bio_in;  // artist page: on its bio panel; scrolling inside it
 static bool g_art_like;  // artist page: on its heart (above the bio panel)
+static bool g_art_radio;  // artist page: on its Artist radio button (left of the heart)
+static void artistRadio(const char *artist_id, const char *name, const char *cover);
 static float g_bio_scroll, g_bio_scroll_target;
 static bool g_bio_pop;      // the whole bio in a popup over the browse panel
 static float g_biop_scroll, g_biop_scroll_target;
@@ -967,7 +1104,7 @@ static void openView(const char *title, JobKind job, const char *arg, bool repla
     v->loading = true;
     v->grid = job == JOB_FAV_ALBUMS || job == JOB_PLAYLISTS || job == JOB_FAV_ARTISTS || job == JOB_MIXES;
     if (job == JOB_HOME || job == JOB_ARTIST || job == JOB_PAGE) homeReset(), g_home_tabs = false;
-    g_bio_sel = g_bio_in = g_bio_pop = g_alb_credits = g_art_like = false;
+    g_bio_sel = g_bio_in = g_bio_pop = g_alb_credits = g_art_like = g_art_radio = false;
     g_bio_scroll = g_bio_scroll_target = 0;
     if (job == JOB_ARTIST && arg && arg[0]) textRequest(TEXT_BIO, arg);  // its first lines go under the name
     if (job == JOB_TEXT) {  // its words come from the action thread (textRequest)
@@ -1029,8 +1166,8 @@ static bool systemKeyboard(const char *title, char *out, size_t size)
 // sign_out: forget the current session now; otherwise it stays until the new one is approved.
 static void startLogin(bool sign_out)
 {
-    playerStop();
-    if (sign_out) {
+    if (sign_out) {  // (switching keeps the music until the new account is approved)
+        playerStop();
         tidalSignOut();
     }
     g_screen = SCREEN_LOGIN;
@@ -1039,6 +1176,70 @@ static void startLogin(bool sign_out)
     g_login_result = 0;
     mutexUnlock(&g_job_lock);
     submit(JOB_LOGIN_START, NULL, -1);
+}
+
+// The phone page's account controls (sign in, switch user, sign out) while the app is open,
+// as the background plugin has them (/api/x/); the main loop does them (it owns the screens).
+static volatile int g_rx_acct;  // 1 switch user / sign in, 2 cancel that, 3 sign out
+static json_t *appAccountJson(void)
+{
+    json_t *o = json_object();
+    json_object_set_new(o, "signed_in", json_boolean(tidalSignedIn()));
+    json_object_set_new(o, "user", json_string(tidalUserName() ? tidalUserName() : ""));
+    json_object_set_new(o, "lossless", json_boolean(tidalIsLossless()));
+    mutexLock(&g_job_lock);
+    TidalLogin l = g_login;
+    int r = g_login_result;
+    mutexUnlock(&g_job_lock);
+    bool on = g_screen == SCREEN_LOGIN;
+    const char *st = on && r < 0 ? "failed" : on && l.user_code[0] ? "waiting" : "";
+    json_object_set_new(o, "login", json_string(st));
+    if (!strcmp(st, "waiting")) {
+        char url[160];
+        snprintf(url, sizeof url, "%s%s", strncmp(l.url, "http", 4) ? "https://" : "", l.url);
+        json_object_set_new(o, "url", json_string(url));
+        json_object_set_new(o, "code", json_string(l.user_code));
+    }
+    if (!strcmp(st, "failed")) json_object_set_new(o, "error", json_string(l.error[0] ? l.error : "Sign-in failed"));
+    return o;
+}
+static json_t *appRoute(const char *method, const char *path, const char *query)
+{
+    if (!strcmp(path, "/api/x/account")) return appAccountJson();
+    if (!strcmp(path, "/api/x/accounts")) {
+        TidalAccount a[8];
+        int n = tidalAccounts(a, 8);
+        json_t *arr = json_array();
+        for (int i = 0; i < n; i++)
+            json_array_append_new(arr, json_pack("{s:I, s:s, s:s}", "id", (json_int_t)a[i].id, "name", a[i].name, "pic", a[i].pic));
+        return json_pack("{s:o}", "accounts", arr);
+    }
+    if (strcmp(method, "POST")) return NULL;
+    if (!strcmp(path, "/api/x/switch")) {
+        const char *q = query ? strstr(query, "id=") : NULL;
+        long long want = q ? atoll(q + 3) : 0;
+        if (want <= 0) return json_pack("{s:s}", "error", "No account");
+        g_switch_result = 0;
+        g_rx_switch = want;
+        for (int i = 0; i < 200 && g_rx_switch; i++) svcSleepThread(50000000ULL);
+        json_t *o = appAccountJson();
+        if (g_switch_result < 0) json_object_set_new(o, "relogin", json_true());
+        else if (tidalUserId() != want) json_object_set_new(o, "error", json_string("Couldn't switch: try again"));
+        return o;
+    }
+    int ask = !strcmp(path, "/api/x/login") ? 1 : !strcmp(path, "/api/x/logincancel") ? 2 : !strcmp(path, "/api/x/signout") ? 3 : 0;
+    if (!ask) return NULL;  // (not /api/x/pause or info: those are the plugin's)
+    g_rx_acct = ask;
+    for (int i = 0; i < 80; i++) {  // until the main loop has it going (a sign-in: its code is here)
+        svcSleepThread(50000000ULL);
+        if (g_rx_acct) continue;
+        if (ask != 1) break;
+        mutexLock(&g_job_lock);
+        bool ready = g_login.user_code[0] || g_login_result < 0;
+        mutexUnlock(&g_job_lock);
+        if (ready) break;
+    }
+    return appAccountJson();
 }
 
 static void openMenu(int m)
@@ -1074,6 +1275,7 @@ static void openMenu(int m)
         g_ctl_page = g_ctl_listen = g_credits = false;
         g_set_sel = 0;
         g_set_col = 0;
+        g_set_tabs = false;
         break;
     case MENU_EXIT: g_quit = true; break;
     default: break;
@@ -1100,11 +1302,18 @@ static void activateItem(View *v, int index)
         else playerPlayList(it, 1, 0);
         playerSetContextName(v->title);
     } else if (it->kind == ITEM_ALBUM || it->kind == ITEM_PLAYLIST) {
-        char cover[64];
+        char cover[64], plsub[160] = "";
         snprintf(cover, sizeof cover, "%s", it->cover);
+        if (it->kind == ITEM_PLAYLIST) {  // "1758 tracks  ·  by X  ·  4 hr 12 min" under the title (Luke)
+            int m = (it->duration + 30) / 60;
+            if (m >= 60) snprintf(plsub, sizeof plsub, "%.120s  ·  %d hr %d min", it->subtitle, m / 60, m % 60);
+            else if (m) snprintf(plsub, sizeof plsub, "%.120s  ·  %d min", it->subtitle, m);
+            else snprintf(plsub, sizeof plsub, "%.120s", it->subtitle);
+        }
         openView(it->title, it->kind == ITEM_ALBUM ? JOB_ALBUM : JOB_PLAYLIST, it->id, false);
         View *nv = &g_views[g_view_count - 1];
         snprintf(nv->cover, sizeof nv->cover, "%s", cover);
+        if (plsub[0]) snprintf(nv->sub, sizeof nv->sub, "%s", plsub);
         if (it->kind == ITEM_ALBUM) {
             Item *src = NULL;  // it may have moved if openView dropped a view; find it again
             View *pv = g_view_count > 1 ? &g_views[g_view_count - 2] : NULL;
@@ -1143,8 +1352,8 @@ enum { ACT_NONE, ACT_MENU, ACT_ITEM, ACT_BACK, ACT_PLAYPAUSE, ACT_NEXT, ACT_PREV
        ACT_SORT_PICK, ACT_SORT_CLOSE, ACT_VIS_UI, ACT_VIS_STYLE, ACT_EQ_BAND, ACT_EQ_PRESET, ACT_EQ_TOGGLE,
        ACT_EQ_OPEN, ACT_EQ_BACK, ACT_SHUFFLE, ACT_REPEAT, ACT_PLAY_ALL, ACT_SHUFFLE_ALL, ACT_SETTING,
        ACT_NORM, ACT_EQ_SAVE, ACT_THEME, ACT_CTL_OPEN, ACT_CTL_ROW, ACT_CTL_BACK, ACT_SS, ACT_AUTOQUEUE, ACT_QUEUE_OPEN,
-       ACT_POP_PICK, ACT_POP_CLOSE, ACT_GAPLESS, ACT_XFADE, ACT_LYRICS, ACT_LYRIC_SEEK, ACT_VISLYR, ACT_Q_ITEM, ACT_Q_CLEAR, ACT_Q_BACK, ACT_Q_AREA, ACT_LIKE, ACT_PICK_ROW,
-       ACT_PICK_CLOSE, ACT_HOME_TAB, ACT_ACCOUNT, ACT_INFO, ACT_BIO, ACT_PAGE_LIKE, ACT_SLEEP, ACT_FILTER_MENU, ACT_FILTER_PICK, ACT_FILTER_CLOSE, ACT_HOME_LINK, ACT_EQ_MODE, ACT_UPDATE, ACT_UPD_PICK, ACT_UPD_CANCEL };
+       ACT_POP_PICK, ACT_POP_CLOSE, ACT_GAPLESS, ACT_XFADE, ACT_LYRICS, ACT_LYRIC_SEEK, ACT_VISLYR, ACT_VSHUF, ACT_Q_ITEM, ACT_Q_CLEAR, ACT_Q_BACK, ACT_Q_AREA, ACT_LIKE, ACT_PICK_ROW,
+       ACT_PICK_CLOSE, ACT_HOME_TAB, ACT_ACCOUNT, ACT_INFO, ACT_BIO, ACT_PAGE_LIKE, ACT_SLEEP, ACT_FILTER_MENU, ACT_FILTER_PICK, ACT_FILTER_CLOSE, ACT_HOME_LINK, ACT_EQ_MODE, ACT_UPDATE, ACT_UPD_PICK, ACT_UPD_CANCEL, ACT_ALB_ARTIST, ACT_ART_RADIO, ACT_UNDO, ACT_FULL_LINK, ACT_SET_TAB, ACT_REMOTE, ACT_BGPLUGIN, ACT_BGPLAY };
 // Self-update (Settings > Updates); defined before main().
 static void updAction(int act, int arg);
 static const char *updRowLabel(void);
@@ -1239,7 +1448,12 @@ static void drawPressFeedback(void)
 
 // ---------------------------------------------------------------- drawing helpers
 
-#define LIST_X 300
+// The sidebar is as wide as its widest text (the logo, or the longest menu item in bold) plus the
+// gap the logo icon has from the screen's left edge; sidebarMeasure() sets it at the first frame.
+static int g_side_w = 270;
+#define SIDEBAR_W g_side_w
+#define SIDE_ICON_X 24  // the logo icon's gap from the left edge
+#define LIST_X (g_side_w + 30)
 #define LIST_TOP0 92                // the list's top, under the header
 static int g_list_cols = 2;  // one column on an album of under 13 tracks, so they run down in order
 static int g_list_top = LIST_TOP0;  // lower on an album page, under its artwork and title
@@ -1248,7 +1462,7 @@ static int g_list_top = LIST_TOP0;  // lower on an album page, under its artwork
 #define ALBUM_ROW_H 56     // its tracks, packed tighter
 #define ARTIST_HERO 262    // an artist page's picture, name and bio, above its rows (scrolls with them)
 #define LIST_BOTTOM 606
-#define LIST_W 950
+#define LIST_W (1250 - LIST_X)  // the right edge stays where it was
 #define ROW_H 76
 #define LIST_COLS g_list_cols
 #define COL_GAP 34
@@ -1256,7 +1470,7 @@ static int g_list_top = LIST_TOP0;  // lower on an album page, under its artwork
 #define THUMB_S 60
 #define GRID_COLS 5
 #define TILE 168
-#define TILE_GAP 27
+#define TILE_GAP ((LIST_W - GRID_COLS * TILE) / (GRID_COLS - 1))  // the grid fills the width
 #define TILE_H 252
 
 static void fmtTime(double s, char *out, size_t size)
@@ -1441,6 +1655,24 @@ static void drawPlayIcon(int cx, int cy, int s, uint32_t c)
     float l = cx - s * 0.36f, r = cx + s * 0.5f;
     gfxAABegin(cx - s, cy - s, 2 * s, 2 * s);
     gfxTriF(l, cy - s / 2.f, l, cy + s / 2.f, r, (float)cy, c);
+    gfxAAEnd(c);
+}
+
+// A small speaker with two sound waves, s across: marks the track that is playing in lists.
+static void drawSpeakerIcon(int cx, int cy, int s, uint32_t c)
+{
+    float u = s / 16.f, x0 = cx - 8 * u;
+    gfxAABegin(cx - s, cy - s, 2 * s, 2 * s);
+    gfxRectF(x0, cy - 2.5f * u, 3 * u, 5 * u, c);
+    gfxTriF(x0 + 2 * u, cy - 2.5f * u, x0 + 7 * u, cy - 6.5f * u, x0 + 2 * u, cy + 2.5f * u, c);
+    gfxTriF(x0 + 7 * u, cy - 6.5f * u, x0 + 7 * u, cy + 6.5f * u, x0 + 2 * u, cy + 2.5f * u, c);
+    for (int w = 0; w < 2; w++) {  // the waves: arcs of 70 degrees either side
+        float r = (w ? 7.5f : 4.5f) * u, ox = x0 + 7.5f * u;
+        for (int k = 0; k < 6; k++) {
+            float a0 = -1.22f + k * 0.407f, a1 = a0 + 0.407f;
+            gfxLine(ox + r * cosf(a0), cy + r * sinf(a0), ox + r * cosf(a1), cy + r * sinf(a1), 1.6f * u, c);
+        }
+    }
     gfxAAEnd(c);
 }
 
@@ -1700,6 +1932,15 @@ static float holdFrac(void)
     return f < 0 ? 0 : f > 1 ? 1 : f;
 }
 
+// A picked-up row (move mode), as in the web remote: lifted, blue, with a grip at its right end.
+static void moveLifted(int x, int y, int w, int h)
+{
+    gfxRectAlpha(x + 4, y + 8, w, h, RGB(0, 0, 0), 120);  // its shadow
+    gfxRoundRect(x, y, w, h, 10, C_ACCENT_MID);
+    for (int k = -1; k <= 1; k++) gfxRoundRect(x + w - 40, y + h / 2 + k * 7 - 1, 22, 3, 1, C_TEXT);
+}
+
+static View *moveView(void);
 static void drawList(View *v, const PlayerStatus *ps)
 {
     if (v->job == JOB_ALBUM && g_alb_credits) {  // the credits, where the tracks were
@@ -1713,13 +1954,27 @@ static void drawList(View *v, const PlayerStatus *ps)
     if (nt < v->list.count) drawHome(v);  // an album's rows under its tracks
     bool listMixed = false;  // tracks among albums etc. (search): tracks get a label too
     for (int i = 1; i < nt && !listMixed; i++) listMixed = v->list.items[i].kind != v->list.items[0].kind;
-    for (int i = first; i < nt; i++) {
-        int r = i / LIST_COLS, c = i % LIST_COLS;
-        int x0 = LIST_X + c * (COL_W + COL_GAP), y = y0 + r * RH;
-        if (y > LIST_BOTTOM) break;
+    int lifted = g_move == MOVE_PL && v == moveView() ? g_move_i : -1;
+    int start = lifted >= 0 && first > 0 ? first - LIST_COLS : first;  // rows sliding in from above
+    if (start < 0) start = 0;
+    for (int pass = 0; pass < 2; pass++)  // the picked-up row last, so it is on top
+    for (int i = pass ? lifted : start; i < nt && i >= 0; i = pass ? -1 : i + 1) {
+        if (!pass && i == lifted) continue;
+        bool moving = i == lifted;
+        float p = moving ? moveLiftPos() : lifted >= 0 ? (float)i + moveRowOff(i) : (float)i;
+        int pa = (int)floorf(p), pb = pa + 1;
+        float f = p - (float)pa;
+        float xa = LIST_X + (pa % LIST_COLS) * (COL_W + COL_GAP), xb = LIST_X + (pb % LIST_COLS) * (COL_W + COL_GAP);
+        float ya = y0 + (pa / LIST_COLS) * RH, yb = y0 + (pb / LIST_COLS) * RH;
+        int x0 = (int)lroundf(xa + (xb - xa) * f), y = (int)lroundf(ya + (yb - ya) * f);
+        if (y > LIST_BOTTOM + RH) {
+            if (!pass) break;
+            continue;
+        }
         Item *it = &v->list.items[i];
         bool sel = i == v->sel;
-        if (sel) gfxRoundRect(x0 - 10, y, COL_W + 20, RH - 6, 10, g_focus_list ? C_ACCENT_DARK : C_SEL);
+        if (moving) moveLifted(x0 - 10, y, COL_W + 20, RH - 6);
+        else if (sel) gfxRoundRect(x0 - 10, y, COL_W + 20, RH - 6, 10, g_focus_list ? C_ACCENT_DARK : C_SEL);
         float hf = sel ? holdFrac() : 0;
         if (hf > 0) gfxRoundRect(x0, y + RH - 13, (int)(COL_W * hf), 4, 2, C_ACCENT);
         bool playing = it->kind == ITEM_TRACK && ps->state != PLAYER_STOPPED && strcmp(ps->track.id, it->id) == 0;
@@ -1730,7 +1985,8 @@ static void drawList(View *v, const PlayerStatus *ps)
             for (int k = 0; k < v->list.count && !discs; k++) discs = v->list.items[k].disc > 1;
             if (discs) snprintf(no, sizeof no, "%d-%d", it->disc ? it->disc : 1, it->track_no);
             else snprintf(no, sizeof no, "%d", it->track_no);
-            gfxTextC(x0, y, THUMB_S, RH - 6, 22, FONT_BOLD, playing ? C_ACCENT : C_DIM, no);
+            if (playing) drawSpeakerIcon(x0 + THUMB_S / 2, y + (RH - 6) / 2, 22, C_ACCENT);  // in its number's place
+            else gfxTextC(x0, y, THUMB_S, RH - 6, 22, FONT_BOLD, C_DIM, no);
         } else if (it->kind == ITEM_MENU && !it->cover[0]) {
             // A link to more (e.g. "More top tracks"): an arrow, not an empty cover.
             int cx = x0 + THUMB_S / 2, cy = y + 5 + THUMB_S / 2;
@@ -1757,6 +2013,11 @@ static void drawList(View *v, const PlayerStatus *ps)
             dur_w += dur_w ? 24 : 20;
         }
         int x = tx;
+        if (playing && !(v->job == JOB_ALBUM && it->track_no)) {  // a speaker before the name
+            int sy = v->job == JOB_ALBUM ? y + (RH - 6) / 2 : y + 22;
+            drawSpeakerIcon(x + 10, sy, 20, C_ACCENT);
+            x += 26;
+        }
         if (kind) x += gfxText(x, y + 13, 13, FONT_BOLD, C_ACCENT, kind) + 8;
         if (v->job == JOB_ALBUM) {  // the header has artist and album: just the name
             gfxTextFit(x, y + (RH - 6) / 2 - 14, 22, playing ? FONT_BOLD : FONT_REGULAR, tc, it->title, x0 + COL_W - x - dur_w - 12);
@@ -1768,12 +2029,22 @@ static void drawList(View *v, const PlayerStatus *ps)
         }
         if (y + RH > LIST_TOP && y < LIST_BOTTOM) hit(x0 - 10, y, COL_W + 20, RH - 6, ACT_ITEM, i);
         if (y + RH > LIST_TOP && y < LIST_BOTTOM) hitShape(x0 - 10, y, COL_W + 20, RH - 6, 10);
+        if (g_move == MOVE_PL && !moving) gfxRectAlpha(x0 - 10, y, COL_W + 20, RH - 6, C_BG, 130);  // the rest dimmed
     }
     // Covers a screenful below (and half one above) load behind the ones on screen.
     int per = ((LIST_BOTTOM - LIST_TOP) / RH + 1) * LIST_COLS;
     for (int i = first + per; i < first + 2 * per && i < nt; i++) artPrefetch(v->list.items[i].cover, THUMB_S);
     for (int i = first - per / 2; i < first && i < v->list.count; i++)
         if (i >= 0) artPrefetch(v->list.items[i].cover, THUMB_S);
+}
+
+// The track now playing, wherever it turns up (tiles too), is drawn in the accent colour (Luke)
+static bool itemPlaying(const Item *it)
+{
+    if (it->kind != ITEM_TRACK) return false;
+    PlayerStatus ps;
+    playerStatus(&ps);
+    return ps.state != PLAYER_STOPPED && ps.track.id[0] && strcmp(ps.track.id, it->id) == 0;
 }
 
 static void drawGrid(View *v)
@@ -1793,7 +2064,7 @@ static void drawGrid(View *v)
         if (hf > 0) gfxRoundRect(x, y + TILE_H - 26, (int)(TILE * hf), 4, 2, C_ACCENT);
         drawArt(it->cover, x, y, TILE, false);
         likedBadge(it, x, y, TILE);
-        gfxTextFit(x, y + TILE + 8, 20, FONT_BOLD, C_TEXT, it->title, TILE);
+        gfxTextFit(x, y + TILE + 8, 20, FONT_BOLD, itemPlaying(it) ? C_ACCENT : C_TEXT, it->title, TILE);
         char sb[200];
         gfxTextFit(x, y + TILE + 36, 16, FONT_REGULAR, C_DIM, itemSub(it, sb, sizeof sb), TILE);
         if (y + TILE_H > LIST_TOP && y < LIST_BOTTOM) hit(x - 8, y - 8, TILE + 16, TILE_H - 4, ACT_ITEM, i);
@@ -1923,7 +2194,7 @@ static void drawHome(View *v)
         for (int k = 0; k < sh[s].count; k++) {
             int i = sh[s].first + k;
             int x = LIST_X + k * HOME_STRIDE - (int)g_home_x[s];
-            if (x + HOME_TILE < 270) continue;
+            if (x + HOME_TILE < SIDEBAR_W) continue;
             if (x > SCREEN_W) {
                 artPrefetch(v->list.items[i].cover, HOME_TILE);  // the next one in
                 break;
@@ -1950,9 +2221,9 @@ static void drawHome(View *v)
             if (v->job == JOB_ARTIST && it->kind == ITEM_TRACK) {  // top tracks are numbered
                 char num[220];
                 snprintf(num, sizeof num, "%d. %s", k + 1, it->title);
-                gfxTextFit(x, ty + HOME_TILE + 6, 18, FONT_BOLD, C_TEXT, num, HOME_TILE);
+                gfxTextFit(x, ty + HOME_TILE + 6, 18, FONT_BOLD, itemPlaying(it) ? C_ACCENT : C_TEXT, num, HOME_TILE);
             } else {
-                gfxTextFit(x, ty + HOME_TILE + 6, 18, FONT_BOLD, C_TEXT, it->title, HOME_TILE);
+                gfxTextFit(x, ty + HOME_TILE + 6, 18, FONT_BOLD, itemPlaying(it) ? C_ACCENT : C_TEXT, it->title, HOME_TILE);
             }
             char sb[200];
             const char *sub = it->kind == ITEM_ARTIST ? (mixed ? "" : "Artist") : it->kind == ITEM_TRACK ? it->artist : itemSub(it, sb, sizeof sb);
@@ -1981,7 +2252,7 @@ static void drawHome(View *v)
         float lfade = g_home_x[s] / 120.f;
         if (lfade > 1) lfade = 1;
         if (lfade > 0.01f) {
-            int fw = 96, lx = 270;  // the sidebar's edge
+            int fw = 96, lx = SIDEBAR_W;  // the sidebar's edge
             for (int i = 0; i < fw; i++) {
                 float f = (i + 1) / (float)fw;
                 int a = (int)(255 * lfade * f * f * (3 - 2 * f) + 0.5f);
@@ -2188,18 +2459,23 @@ static const char *settingValue(int row)
 }
 
 // Shuffle and repeat live on the now-playing controls, not here.
-#define SETTING_ROWS 13
+#define SETTING_ROWS 17
 #define SET_ROW_SS 4
 #define SET_ROW_GAPLESS 5
 #define SET_ROW_XFADE 6
 #define SET_ROW_VISLYR 7
-#define SET_ROW_AUTOQUEUE 8
-#define SET_ROW_SLEEP 9
-#define SET_ROW_UPDATE 10
-#define SET_ROW_ACCOUNT 11
-#define SET_ROW_CREDITS 12
+#define SET_ROW_VSHUF 8
+#define SET_ROW_AUTOQUEUE 9
+#define SET_ROW_SLEEP 10
+#define SET_ROW_REMOTE 11
+#define SET_ROW_BG 12  // Background player (the kaiHEN plugin, plugin/)
+#define SET_ROW_BGPLAY 13  // Carry on playing when closed (needs the background player)
+#define SET_ROW_UPDATE 14
+#define SET_ROW_ACCOUNT 15
+#define SET_ROW_CREDITS 16
+
 // A row that can't be chosen right now: the sleep timer while autoqueue is on.
-static bool settingRowOff(int row) { return row == SET_ROW_SLEEP && g_autoqueue; }
+static bool settingRowOff(int row) { return (row == SET_ROW_SLEEP && g_autoqueue) || (row == SET_ROW_BGPLAY && !g_bg_on); }
 
 static void settingChange(int row, int dir)
 {
@@ -2245,10 +2521,10 @@ static void drawPillButton(int x, int y, int w, int h, const char *label, bool f
 // Settings > Controls: one row per remappable action, then Reset.
 static void drawControls(void)
 {
-    int bkw = drawBackPill(LIST_X - 4, 28, 40, C_SEL);
+    int bkw = drawBackPill(LIST_X - 4, 30, 40, C_SEL);
     hit(LIST_X - 10, 16, bkw + 12, 64, ACT_CTL_BACK, 0);
-    hitShape(LIST_X - 4, 28, bkw, 40, PILL_R);
-    gfxText(LIST_X - 4 + bkw + 16, 28, 32, FONT_BOLD, C_TEXT, "Controls");
+    hitShape(LIST_X - 4, 30, bkw, 40, PILL_R);
+    gfxTextV(LIST_X - 4 + bkw + 16, 30, 40, 32, FONT_BOLD, C_TEXT, "Controls");
     const int rh = 56;
     for (int i = 0; i <= BIND_COUNT; i++) {
         int y = LIST_TOP + 4 + i * rh + (i == BIND_COUNT ? 10 : 0);
@@ -2281,10 +2557,10 @@ static void drawControls(void)
 // build, 13 Dec: FFmpeg is the devkitPro portlib, configured --enable-gpl). A or B goes back.
 static void drawCredits(void)
 {
-    int bkw = drawBackPill(LIST_X - 4, 28, 40, C_SEL);
+    int bkw = drawBackPill(LIST_X - 4, 30, 40, C_SEL);
     hit(LIST_X - 10, 16, bkw + 12, 64, ACT_CTL_BACK, 0);
-    hitShape(LIST_X - 4, 28, bkw, 40, PILL_R);
-    gfxText(LIST_X - 4 + bkw + 16, 28, 32, FONT_BOLD, C_TEXT, "Credits");
+    hitShape(LIST_X - 4, 30, bkw, 40, PILL_R);
+    gfxTextV(LIST_X - 4 + bkw + 16, 30, 40, 32, FONT_BOLD, C_TEXT, "Credits");
     static const char *intro[] = {
         "SW2Tide. Copyright (c) 2026 Rodpad.",
         "SW2Tide is an independent, unofficial application. It is not affiliated with, sponsored by or endorsed by TIDAL.",
@@ -2342,19 +2618,61 @@ static void ctlCapture(u64 down)
 // Controls on each settings row, left to right (Left/Right move between them).
 static int settingCols(int row)
 {
-    return row == SET_ROW_SLEEP ? SLEEP_COUNT : row == 0 ? 3 : row == SET_ROW_XFADE || row == SET_ROW_ACCOUNT ? 2
+    return row == SET_ROW_SLEEP ? SLEEP_COUNT : row == 0 ? EQ_SLOTS + 1 : row == SET_ROW_XFADE || row == SET_ROW_ACCOUNT || row == SET_ROW_VSHUF ? 2
          : row == 2 ? THEME_COUNT
-         : (row == 3 || row == SET_ROW_CREDITS || row == SET_ROW_UPDATE || row == SET_ROW_AUTOQUEUE || row == SET_ROW_GAPLESS ||
+         : (row == 3 || row == SET_ROW_CREDITS || row == SET_ROW_UPDATE || row == SET_ROW_REMOTE || row == SET_ROW_BG || row == SET_ROW_BGPLAY || row == SET_ROW_AUTOQUEUE || row == SET_ROW_GAPLESS ||
             row == SET_ROW_VISLYR) ? 1 : 3;
 }
 
 // Settings rows: top (before scrolling) and height.
-static int settingRowY(int i) { return LIST_TOP + 6 + i * 116 + (i > 2 ? 50 : 0); }
-static int settingRowH(int i) { return i == 2 ? 150 : 100; }
+// The Equaliser and Theme rows are taller: their buttons get a line of their own.
+// Settings are in tabs (buttons top right, like Home's For you / Explore): each lists its rows
+// in order, -1 ending it. The tab shown is always the one holding g_set_sel; g_set_tabs: the
+// cursor is on the tab buttons (g_set_tab_sel).
+#define SET_TABS 5
+static const char *const SET_TAB_NAMES[SET_TABS] = {"Sound", "Playback", "Appearance", "Controls", "About"};
+static const int SET_TAB_ROWS[SET_TABS][6] = {
+    {0, 1, SET_ROW_GAPLESS, SET_ROW_XFADE, -1},                       // Equaliser, normalisation
+    {SET_ROW_AUTOQUEUE, SET_ROW_SLEEP, SET_ROW_BG, SET_ROW_BGPLAY, -1},
+    {2, SET_ROW_SS, SET_ROW_VISLYR, SET_ROW_VSHUF, -1},               // Theme, screensaver, visualisers
+    {3, SET_ROW_REMOTE, -1},                                         // Controls, phone remote
+    {SET_ROW_UPDATE, SET_ROW_ACCOUNT, SET_ROW_CREDITS, -1},
+};
+static int settingTab(int row)
+{
+    for (int t = 0; t < SET_TABS; t++)
+        for (int k = 0; SET_TAB_ROWS[t][k] >= 0; k++)
+            if (SET_TAB_ROWS[t][k] == row) return t;
+    return 0;
+}
+static int settingRowH(int i) { return i == 2 || i == 0 ? 150 : 100; }
+// A row's top (before scrolling) in its tab.
+static int settingRowY(int i)
+{
+    int t = settingTab(i), y = LIST_TOP + 6;
+    for (int k = 0; SET_TAB_ROWS[t][k] >= 0 && SET_TAB_ROWS[t][k] != i; k++) y += settingRowH(SET_TAB_ROWS[t][k]) + 16;
+    return y;
+}
 static float settingScrollMax(void)
 {
-    float m = (float)(settingRowY(SETTING_ROWS - 1) + settingRowH(SETTING_ROWS - 1) - (LIST_BOTTOM - 4));
+    const int *rows = SET_TAB_ROWS[settingTab(g_set_sel)];
+    int last = rows[0];
+    for (int k = 0; rows[k] >= 0; k++) last = rows[k];
+    float m = (float)(settingRowY(last) + settingRowH(last) - (LIST_BOTTOM - 4));
     return m > 0 ? m : 0;
+}
+// The next row of the tab up (dir -1) or down (1) that can be used; -1 at the end.
+static bool settingRowOff(int row);
+static int settingStep(int row, int dir)
+{
+    const int *rows = SET_TAB_ROWS[settingTab(row)];
+    int n = 0, at = 0;
+    while (rows[n] >= 0) n++;
+    for (int k = 0; k < n; k++)
+        if (rows[k] == row) at = k;
+    for (int k = at + dir; k >= 0 && k < n; k += dir)
+        if (!settingRowOff(rows[k])) return rows[k];
+    return -1;
 }
 
 // Screensaver row: column 0 the style, 1 the minutes, 2 the switch.
@@ -2385,11 +2703,8 @@ static void edgeFadesH(int x, int w, int top, int bottom, float scroll, float ma
         int a = (int)(255 * tf * e + 0.5f);
         if (a > 0) gfxRectAlpha(x, top + fht - 1 - i, w, 1, C_BG, a);
     }
-    for (int i = 0; i < fhb; i++) {  // stays light most of the way: the next row's artwork still shows
-        float f = (i + 1) / (float)fhb, e = f * f * f;
-        int a = (int)(255 * bf * e + 0.5f);
-        if (a > 0) gfxRectAlpha(x, bottom - fhb + i, w, 1, C_BG, a);
-    }
+    // straight to the background at the bar, as the web remote; per pixel row and dithered, so no bands (Luke, 18 Dec)
+    if (fhb > 0 && bf > 0) gfxFadeRect(x, bottom - fhb, w, fhb, C_BG, 0, 255 * bf);
 }
 static void edgeFades(int x, int w, int top, int bottom, float scroll, float max)
 {
@@ -2399,10 +2714,10 @@ static void edgeFades(int x, int w, int top, int bottom, float scroll, float max
 static void drawSettings(void)
 {
     static const char *names[] = {"Equaliser", "Volume normalisation", "Theme", "Controls", "Screensaver",
-                                  "Gapless playback", "Crossfade", "Lyrics on visualisers", "Autoqueue related tracks",
-                                  "Sleep timer", "Updates", "TIDAL account", "Credits"};
+                                  "Gapless playback", "Crossfade", "Lyrics on visualisers", "Visualiser cycle", "Autoqueue related tracks",
+                                  "Sleep timer", "Phone remote", "Background plugin", "Continue playing when closed", "Updates", "TIDAL account", "Credits"};
     // (a note with \n takes two lines; Luke's wording, 13 Dec)
-    static const char *notes[] = {"Boosts or cuts bass, mids and treble.",
+    static const char *notes[] = {"Boosts or cuts bass, mids and treble. Headphones covers the 3.5mm jack, USB and Bluetooth audio.",
                                   "Plays every track at a similar loudness.",
                                   "Colour of highlights, buttons and visualisers.",
                                   "Remaps shortcut buttons.",
@@ -2410,8 +2725,12 @@ static void drawSettings(void)
                                   "No silence or gaps between tracks.",
                                   "Fades tracks into each other, except gapless album tracks.",
                                   "Display synced lyrics over visualisers.",
+                                  "Changes visualiser each song or every few minutes, playing each one before any repeats.",
                                   "Automatically adds related tracks for infinite play. Disables the sleep timer.",
                                   "Puts your console to sleep after a period of time.",  // (off: see below)
+                                  "",  // Phone remote: its address, below
+                                  "",  // Background player: below
+                                  "",  // Carry on playing: below
                                   "",  // Updates: see updNote()
                                   "Log out or switch to another TIDAL user account.",
                                   "Third-party software notices and licences."};
@@ -2436,23 +2755,53 @@ static void drawSettings(void)
     g_set_scroll += (g_set_scroll_target - g_set_scroll) * 0.35f;
     if (fabsf(g_set_scroll_target - g_set_scroll) < 0.5f) g_set_scroll = g_set_scroll_target;
     hit(LIST_X - 12, LIST_TOP, LIST_W + 40, LIST_BOTTOM - LIST_TOP, ACT_LIST_AREA, 0);
+    int cur_tab = settingTab(g_set_sel);
     for (int i = 0; i < SETTING_ROWS; i++) {
+        if (settingTab(i) != cur_tab) continue;
         // The Theme row is taller: its swatches get a line of their own.
         int y = settingRowY(i) - (int)g_set_scroll, h = settingRowH(i);
         if (y + h < LIST_TOP - 10 || y > LIST_BOTTOM) continue;
-        bool sel = g_focus_list && i == g_set_sel;
+        bool sel = g_focus_list && !g_set_tabs && i == g_set_sel;
         gfxRoundRect(LIST_X - 10, y, LIST_W + 20, h, 14, sel ? C_ACCENT_DARK : C_PANEL);
         int tw = gfxTextV(LIST_X + 14, y + 10, 40, 24, FONT_BOLD, settingRowOff(i) ? C_DIM : C_TEXT, names[i]);
-        if (i == 2) gfxTextV(LIST_X + 14 + tw + 14, y + 10, 40, 20, FONT_REGULAR, C_DIM, themeName(themeGet()));
+        if (i == 2)  // the theme the cursor is on (else the one chosen)
+            gfxTextV(LIST_X + 14 + tw + 14, y + 10, 40, 20, FONT_REGULAR, C_DIM,
+                     themeName(sel && g_set_col >= 0 && g_set_col < THEME_COUNT ? g_set_col : themeGet()));
         if (i == SET_ROW_SS) {
             char sum[64];
             if (g_ss_on) snprintf(sum, sizeof sum, "%s after %d min", ssStyleName(g_ss_style), g_ss_min);
             else snprintf(sum, sizeof sum, "Off");
             gfxTextV(LIST_X + 14 + tw + 14, y + 10, 40, 20, FONT_REGULAR, C_DIM, sum);
         }
-        char upd_note[96], line1[160];
+        if (i == SET_ROW_UPDATE)  // the version (it was top right, where the tabs are now)
+            gfxTextV(LIST_X + 14 + tw + 14, y + 10, 40, 20, FONT_REGULAR, C_DIM, "Version " APP_VERSION);
+        if (i == SET_ROW_ACCOUNT) {  // who is signed in, with their picture
+            char who[96];
+            mutexLock(&g_job_lock);
+            snprintf(who, sizeof who, "%s", g_profile_name[0] ? g_profile_name : tidalUserName()[0] ? tidalUserName() : "TIDAL");
+            char *at = strchr(who, '@');
+            if (at) *at = 0;
+            int ax = LIST_X + 14 + tw + 14, ay = y + 15;
+            if (g_avatar) gfxImage(ax, ay, 30, 30, g_avatar, AVATAR_PX, AVATAR_PX);
+            mutexUnlock(&g_job_lock);
+            if (!g_avatar) {  // no picture: the first letter in a circle
+                char ini[2] = {who[0] >= 'a' && who[0] <= 'z' ? who[0] - 32 : who[0], 0};
+                gfxCircle(ax + 15, ay + 15, 15, C_ACCENT_DARK);
+                gfxTextC(ax, ay, 30, 30, 16, FONT_BOLD, C_TEXT, ini);
+            }
+            gfxTextV(ax + 40, y + 10, 40, 20, FONT_REGULAR, C_DIM, who);
+        }
+        char upd_note[160], line1[200];
         const char *note2 = NULL;
-        if (i == SET_ROW_UPDATE) {
+        if (i == SET_ROW_REMOTE) {
+            if (!g_remote_on) snprintf(upd_note, sizeof upd_note, "Control SW2Tide from a phone or computer on the same Wi-Fi.");
+            else if (remoteUrl()[0]) snprintf(upd_note, sizeof upd_note, "On a phone on the same Wi-Fi, open %s", remoteUrl());
+            else snprintf(upd_note, sizeof upd_note, "Waiting for a network connection...");
+        } else if (i == SET_ROW_BG) {
+            snprintf(upd_note, sizeof upd_note, "Enables additional functionality when the SW2Tide Switch app is closed.");
+        } else if (i == SET_ROW_BGPLAY) {
+            snprintf(upd_note, sizeof upd_note, "Requires background plugin to function. If music is currently playing, the background plugin continues playback.");
+        } else if (i == SET_ROW_UPDATE) {
             char lv[40];
             updFriendly(g_upd_avail, lv, sizeof lv);
             if (g_upd_avail[0]) snprintf(upd_note, sizeof upd_note, "There is an update available: SW2Tide v%s", lv);
@@ -2470,9 +2819,9 @@ static void drawSettings(void)
         gfxTextFit(LIST_X + 14, y + (note2 && !settingRowOff(i) ? 50 : 56), 17,
                    i == SET_ROW_UPDATE && g_upd_avail[0] ? FONT_BOLD : FONT_REGULAR,
                    i == SET_ROW_UPDATE && g_upd_avail[0] ? (sel ? C_TEXT : C_ACCENT) : C_DIM,
-                   i == SET_ROW_UPDATE ? upd_note : note2 ? line1 : notes[i],
-                   i == 2 ? LIST_W - 28 : i == 0 ? LIST_W - 620 : i == SET_ROW_ACCOUNT ? LIST_W - 360
-                   : i == SET_ROW_UPDATE ? LIST_W - 260 : i == SET_ROW_AUTOQUEUE ? LIST_W - 140 : i == SET_ROW_SLEEP ? LIST_W - 480 : LIST_W - 420);
+                   i == SET_ROW_UPDATE || i == SET_ROW_REMOTE || i == SET_ROW_BG || i == SET_ROW_BGPLAY ? upd_note : note2 ? line1 : notes[i],
+                   i == 2 || i == 0 ? LIST_W - 28 : i == SET_ROW_ACCOUNT ? LIST_W - 360
+                   : i == SET_ROW_UPDATE ? LIST_W - 260 : i == SET_ROW_AUTOQUEUE || i == SET_ROW_REMOTE || i == SET_ROW_BG || i == SET_ROW_BGPLAY ? LIST_W - 140 : i == SET_ROW_SLEEP ? LIST_W - 480 : LIST_W - 420);
         if (!settingRowOff(i)) {
             hit(LIST_X - 10, y, LIST_W + 20, h, ACT_SETTING, i);
             hitShape(LIST_X - 10, y, LIST_W + 20, h, 14);
@@ -2480,19 +2829,23 @@ static void drawSettings(void)
         bgOfRing = sel ? C_ACCENT_DARK : C_PANEL;
         int bh = 48, by = y + (h - bh) / 2, right = LIST_X + LIST_W - 4;
         if (i == 0) {
-            // [Handheld: name] [Docked: name]  [Edit]; A (or a tap) steps a mode's equaliser on.
-            // The one in use now is lit.
-            int ew = 100, ex = right - ew, pw = 220;
-            for (int m = 0; m < 2; m++) {
+            // A line of its own under the note: [Handheld: name] [Docked: name] [Headphones: name]  [Edit].
+            // A (or a tap) steps that output's equaliser on; the one in use now is lit.
+            int ew = 110, ex = right - ew, gap = 12, x0 = LIST_X + 14, py = y + 88;
+            int pw = (ex - 24 - x0 - (EQ_SLOTS - 1) * gap) / EQ_SLOTS;
+            for (int m = 0; m < EQ_SLOTS; m++) {
                 char lab[64], nm[16];
                 snprintf(nm, sizeof nm, "%s", eqSlotName(m));
                 if (strlen(eqSlotName(m)) > 12) snprintf(nm + 10, sizeof nm - 10, "..");
-                snprintf(lab, sizeof lab, "%s: %s", m ? "Docked" : "Handheld", nm);
-                int px = ex - 24 - (2 - m) * pw - (1 - m) * 10;
-                drawPillButton(px, by, pw, bh, lab, sel && g_set_col == m, g_eqm_cur == m && g_eq_on, false,
-                               ACT_EQ_MODE, m);
+                snprintf(lab, sizeof lab, "%s: %s", EQ_SLOT_LABEL[m], nm);
+                for (int n = (int)strlen(nm) - 2; n > 2 && gfxTextWidth(20, FONT_BOLD, lab) > pw - 24; n--) {
+                    snprintf(nm + n, sizeof nm - (size_t)n, "..");  // a long saved name: shorter
+                    snprintf(lab, sizeof lab, "%s: %s", EQ_SLOT_LABEL[m], nm);
+                }
+                drawPillButton(x0 + m * (pw + gap), py, pw, bh, lab, sel && g_set_col == m, g_eqm_cur == m && g_eq_on,
+                               false, ACT_EQ_MODE, m);
             }
-            drawPillButton(ex, by, ew, bh, "Edit", sel && g_set_col == 2, false, false, ACT_EQ_OPEN, 0);
+            drawPillButton(ex, py, ew, bh, "Edit", sel && g_set_col == EQ_SLOTS, false, false, ACT_EQ_OPEN, 0);
         } else if (i == SET_ROW_CREDITS) {
             drawPillButton(right - 120, by, 120, bh, "View", sel && g_set_col == 0, false, false, ACT_CTL_OPEN, 1);
         } else if (i == 3) {
@@ -2501,6 +2854,24 @@ static void drawSettings(void)
             drawSwitch(right - 92, by, g_autoqueue, sel, ACT_AUTOQUEUE, 0);
         } else if (i == SET_ROW_VISLYR) {
             drawSwitch(right - 92, by, g_vis_lyrics, sel, ACT_VISLYR, 0);
+        } else if (i == SET_ROW_VSHUF) {
+            // [Minutes]  [On/Off]
+            int sx = right - 92, mw = 110, mx = sx - 24 - mw;
+            char mins[16];
+            if (g_vshuf_min) snprintf(mins, sizeof mins, "%d min", g_vshuf_min);
+            else snprintf(mins, sizeof mins, "Per song");
+            drawSwitch(sx, by, g_vshuf_on, sel && g_set_col == 1, ACT_VSHUF, 1);
+            drawPillButton(mx, by, mw, bh, mins, sel && g_set_col == 0, false, false, ACT_VSHUF, 0);
+        } else if (i == SET_ROW_REMOTE) {
+            drawSwitch(right - 92, by, g_remote_on, sel, ACT_REMOTE, 0);
+        } else if (i == SET_ROW_BG) {
+            drawSwitch(right - 92, by, g_bg_on, sel, ACT_BGPLUGIN, 0);
+        } else if (i == SET_ROW_BGPLAY) {
+            if (g_bg_on) drawSwitch(right - 92, by, g_bg_play, sel, ACT_BGPLAY, 0);
+            else {  // greyed out until the background player is installed
+                drawSwitch(right - 92, by, false, false, ACT_NONE, 0);
+                gfxRectAlpha(right - 100, by - 4, 108, bh + 8, C_PANEL, 160);
+            }
         } else if (i == SET_ROW_GAPLESS) {
             drawSwitch(right - 92, by, g_gapless, sel, ACT_GAPLESS, 0);
         } else if (i == SET_ROW_XFADE) {
@@ -2570,7 +2941,7 @@ static void drawSettings(void)
     }
     // A scroll bar on the right while there is more above or below.
     float max = settingScrollMax();
-    edgeFades(270, LIST_X + LIST_W + 12 - 270, LIST_TOP - 6, 610, g_set_scroll, max);
+    edgeFades(SIDEBAR_W, LIST_X + LIST_W + 12 - SIDEBAR_W, LIST_TOP - 6, 610, g_set_scroll, max);
     if (max > 1) {
         int top = LIST_TOP, h = LIST_BOTTOM - LIST_TOP - 8, x = LIST_X + LIST_W + 22;
         int th = (int)(h * (float)h / (h + max));
@@ -2580,29 +2951,23 @@ static void drawSettings(void)
         gfxRoundRect(x, ty, 6, th, 3, g_focus_list ? C_ACCENT : C_DIM);
     }
     // The title over rows scrolled up under it.
-    gfxRect(270, 0, SCREEN_W - 270, LIST_TOP - 6, C_BG);
-    hit(270, 0, SCREEN_W - 270, LIST_TOP - 6, ACT_NONE, 0);
+    gfxRect(SIDEBAR_W, 0, SCREEN_W - SIDEBAR_W, LIST_TOP - 6, C_BG);
+    hit(SIDEBAR_W, 0, SCREEN_W - SIDEBAR_W, LIST_TOP - 6, ACT_NONE, 0);
     gfxText(LIST_X, 28, 32, FONT_BOLD, C_TEXT, "Settings");
-    {  // the version, quietly in the top right (clear of the scroll bar), and the profile left of it
-        const char *v = "Version " APP_VERSION;
-        int right = LIST_X + LIST_W - 10, vw = gfxTextWidth(16, FONT_REGULAR, v);
-        gfxText(right - vw, 40, 16, FONT_REGULAR, C_DIM, v);
-        char who[96];
-        mutexLock(&g_job_lock);
-        snprintf(who, sizeof who, "%s", g_profile_name[0] ? g_profile_name : tidalUserName()[0] ? tidalUserName() : "TIDAL");
-        char *at = strchr(who, '@');
-        if (at) *at = 0;
-        int nw = gfxTextWidth(18, FONT_BOLD, who);
-        if (nw > 240) nw = 240;
-        int nx = right - vw - 28 - nw, ax = nx - 40, ay = 31;
-        if (g_avatar) gfxImage(ax, ay, 30, 30, g_avatar, AVATAR_PX, AVATAR_PX);
-        mutexUnlock(&g_job_lock);
-        if (!g_avatar) {  // no picture: the first letter in a circle
-            char ini[2] = {who[0] >= 'a' && who[0] <= 'z' ? who[0] - 32 : who[0], 0};
-            gfxCircle(ax + 15, ay + 15, 15, C_ACCENT_DARK);
-            gfxTextC(ax, ay, 30, 30, 16, FONT_BOLD, C_TEXT, ini);
+    {  // the category tabs, top right (as Home's For you / Explore)
+        int h = 40, y = 30, x = LIST_X + LIST_W - 10;
+        for (int t = SET_TABS - 1; t >= 0; t--) {
+            int w = gfxTextWidth(18, FONT_BOLD, SET_TAB_NAMES[t]) + 44;
+            x -= w;
+            bool on = t == cur_tab, focus = g_focus_list && g_set_tabs && g_set_tab_sel == t;
+            bgOfRing = C_BG;
+            if (focus) focusRing(x, y, w, h, PILL_R);
+            gfxRoundRect(x, y, w, h, PILL_R, on ? C_TEXT : C_SEL);
+            gfxTextC(x, y, w, h, 18, FONT_BOLD, on ? RGB(14, 15, 19) : C_TEXT, SET_TAB_NAMES[t]);
+            hit(x, y - 8, w, h + 16, ACT_SET_TAB, t);
+            hitShape(x, y, w, h, PILL_R);
+            x -= 12;
         }
-        gfxTextFit(nx, 37, 18, FONT_BOLD, C_TEXT, who, 240);
     }
 }
 
@@ -2655,6 +3020,27 @@ static bool viewHasInfo(const View *v) { return v && v->job == JOB_ALBUM && v->a
 
 static const char *infoLabel(const View *v) { return v->job != JOB_ALBUM ? "Artist bio" : g_alb_credits ? "Tracks" : "Credits"; }
 static int infoButtonW(const View *v) { return gfxTextWidth(18, FONT_BOLD, infoLabel(v)) + 48; }
+
+// An album page's "Artist" button (Luke, 13 Dec): opens the album's main artist, taken from its tracks.
+static const Item *albumArtistItem(const View *v)
+{
+    if (!v || v->job != JOB_ALBUM) return NULL;
+    int nt = albumTracks(v);
+    for (int i = 0; i < nt; i++)
+        if (v->list.items[i].artist_id[0]) return &v->list.items[i];
+    return NULL;
+}
+static int artistButtonW(void) { return gfxTextWidth(18, FONT_BOLD, "Artist") + 48; }
+static void drawArtistButton(int x, int y)
+{
+    int h = 40, w = artistButtonW();
+    bgOfRing = C_BG;
+    if (g_focus_list && !g_focus_bar && g_head_sel == 6) focusRing(x, y, w, h, PILL_R);
+    gfxRoundRect(x, y, w, h, PILL_R, C_SEL);
+    gfxTextC(x, y, w, h, 18, FONT_BOLD, C_TEXT, "Artist");
+    hit(x, y - 8, w, h + 16, ACT_ALB_ARTIST, 0);
+    hitShape(x, y, w, h, PILL_R);
+}
 
 static int drawInfoButton(const View *v, int right, int y)
 {
@@ -2714,6 +3100,10 @@ static void drawAlbumHero(View *v)
     if (viewHasPlayButtons(v)) {
         int by = y + s - 44, pr = tx + playButtonsW();
         drawPlayButtons(pr, by);
+        if (albumArtistItem(v)) {
+            drawArtistButton(pr + 12, by);
+            pr += 12 + artistButtonW();
+        }
         drawInfoButton(v, pr + 12 + infoButtonW(v), by);
         if (pageLikeable(v)) drawPageLike(v, pr + 12 + infoButtonW(v) + 12, by);
     }
@@ -2763,25 +3153,41 @@ static void drawBrowse(void)
             }
             if (fb < 0) fb = 0;
             if (ft < 0) ft = 0;
-            edgeFadesH(270, LIST_X + LIST_W + 12 - 270, LIST_TOP - 6, 610, v->scroll,
+            edgeFadesH(SIDEBAR_W, LIST_X + LIST_W + 12 - SIDEBAR_W, LIST_TOP - 6, 610, v->scroll,
                        (float)(contentHeight(v) - (LIST_BOTTOM - LIST_TOP)), ft, fb);
         }
     }
-    gfxRect(270, 0, SCREEN_W - 270, LIST_TOP - 6, C_BG);
+    gfxRect(SIDEBAR_W, 0, SCREEN_W - SIDEBAR_W, LIST_TOP - 6, C_BG);
 
     // Sidebar
-    gfxRect(0, 0, 270, 610, C_PANEL);
-    drawLogoWaves(24, 29, 42, C_ACCENT);  // centred on the page header's buttons (y 30-70)
+    {  // once: the furthest-right element (the logo's title, its tagline or a menu item in bold),
+       // then as much space after it as the logo icon has before it
+        static bool measured;
+        if (!measured) {
+            measured = true;
+            int r = 78 + gfxTextWidth(34, FONT_BOLD, "SW2TIDE") + 2;  // (its shadow sits 2 to the right)
+            int t = 80 + gfxTextWidth(13, FONT_REGULAR, "An unofficial Tidal client");
+            if (t > r) r = t;
+            for (int i = 0; i < MENU_COUNT; i++) {
+                int m = 32 + gfxTextWidth(22, FONT_BOLD, g_menu_names[i]);
+                if (m > r) r = m;
+            }
+            g_side_w = r + SIDE_ICON_X;
+            LOG("ui: sidebar %d wide", g_side_w);
+        }
+    }
+    gfxRect(0, 0, SIDEBAR_W, 610, C_PANEL);
+    drawLogoWaves(SIDE_ICON_X, 29, 42, C_ACCENT);  // centred on the page header's buttons (y 30-70)
     gfxText(80, 27, 34, FONT_BOLD, RGB(0, 0, 0), "SW2TIDE");  // drop shadow
     gfxText(78, 25, 34, FONT_BOLD, C_ACCENT, "SW2TIDE");  // capitals' tops level with the icon's top
     gfxTextFitF(80, 56.67f, 13, FONT_REGULAR, C_DIM, "An unofficial Tidal client", 190);  // bottom on the icon's  // bottom level with the icon's
     for (int i = 0; i < MENU_COUNT; i++) {
         int y = 97 + i * 52;  // (the profile is on Settings, by the version)
         bool sel = i == g_menu;
-        if (sel) gfxRoundRect(14, y, 242, 46, 10, g_focus_list ? C_SEL : C_ACCENT_MID);
+        if (sel) gfxRoundRect(14, y, SIDEBAR_W - 28, 46, 10, g_focus_list ? C_SEL : C_ACCENT_MID);
         gfxTextV(32, y, 46, 22, sel ? FONT_BOLD : FONT_REGULAR, C_TEXT, g_menu_names[i]);
-        hit(14, y, 242, 46, ACT_MENU, i);
-        hitShape(14, y, 242, 46, 10);
+        hit(14, y, SIDEBAR_W - 28, 46, ACT_MENU, i);
+        hitShape(14, y, SIDEBAR_W - 28, 46, 10);
     }
 
     // Header
@@ -2791,9 +3197,9 @@ static void drawBrowse(void)
     }
     int tx = LIST_X;
     if (g_view_count > 1) {
-        int bw = drawBackPill(LIST_X - 4, 28, 40, C_SEL);
+        int bw = drawBackPill(LIST_X - 4, 30, 40, C_SEL);
         hit(LIST_X - 10, 16, bw + 12, 64, ACT_BACK, 0);
-        hitShape(LIST_X - 4, 28, bw, 40, PILL_R);
+        hitShape(LIST_X - 4, 30, bw, 40, PILL_R);
         tx = LIST_X - 4 + bw + 16;
     }
     if (!v) {
@@ -2831,14 +3237,14 @@ static void drawBrowse(void)
     }
     if (album || (artist && v->scroll < ARTIST_HERO - 70)) {
         // The page's own header says what it is; the bar just names the kind of page.
-        gfxTextV(tx, 28, 40, 22, FONT_BOLD, C_DIM, album ? "Album" : "Artist");
+        gfxTextV(tx, 30, 40, 22, FONT_BOLD, C_DIM, album ? "Album" : "Artist");
     } else if (artist) {  // scrolled down: the name stays in view
-        gfxTextFit(tx, 28, 32, FONT_BOLD, C_TEXT, v->title, right - tx);
+        gfxTextFitV(tx, 30, 40, 32, FONT_BOLD, C_TEXT, v->title, right - tx);
     } else if (v->sub[0]) {
         gfxTextFit(tx, 18, 28, FONT_BOLD, C_TEXT, v->title, right - tx);
         gfxTextFit(tx, 54, 17, FONT_REGULAR, C_DIM, v->sub, right - tx);
     } else {
-        gfxTextFit(tx, 28, 32, FONT_BOLD, C_TEXT, v->title, right - tx);
+        gfxTextFitV(tx, 30, 40, 32, FONT_BOLD, C_TEXT, v->title, right - tx);
     }
     if (v->job == JOB_TEXT) {
         // drawTextBody did it all
@@ -3108,7 +3514,7 @@ static void drawNowPlaying(void)
         else if (ps.state == PLAYER_ERROR)
             gfxTextFit(px, 655, 17, FONT_REGULAR, C_ERR, ps.error, 500);
         else
-            gfxTextFit(px, 655, 17, FONT_REGULAR, C_DIM, ps.track.subtitle, 500);
+            { char sy[300]; gfxTextFit(px, 655, 17, FONT_REGULAR, C_DIM, trackSubYear(&ps.track, sy, sizeof sy), 500); }
         // Title and artist together, as far below the cover's top as the timeline is above its bottom.
         if (bar && g_bar_sel == BAR_SEEK) focusRing(px - 8, 688, pw + 16, 18, 9);
         drawProgress(px, 694, pw, 6, &ps, bar && g_bar_sel == BAR_SEEK);
@@ -3138,6 +3544,101 @@ static uint32_t mix(uint32_t a, uint32_t b, int t)
     int ar = a & 255, ag = (a >> 8) & 255, ab = (a >> 16) & 255;
     int br = b & 255, bg = (b >> 8) & 255, bb = (b >> 16) & 255;
     return RGB(ar + (br - ar) * t / 255, ag + (bg - ag) * t / 255, ab + (bb - ab) * t / 255);
+}
+
+// The playing track's subtitle with its album's release year ("Artist  ·  Album  ·  2001") for the mini
+// player and the full-screen player (Luke, 13 Dec). Tracks carry TIDAL's upload date, not the release, so
+// the year comes from the album, asked for once per album on a small thread.
+static Thread g_year_thread;
+static bool g_year_thread_on;
+static volatile bool g_year_busy;
+static char g_year_album[24], g_year_want[24];
+static volatile int g_year;
+static void yearMain(void *arg)
+{
+    (void)arg;
+    int y = tidalAlbumYear(g_year_want);
+    g_year = y;
+    memcpy(g_year_album, g_year_want, sizeof g_year_album);
+    g_year_busy = false;
+}
+static const char *trackSubYear(const Item *t, char *buf, int n)
+{
+    if (t->album_id[0] && strcmp(t->album_id, g_year_album) && !g_year_busy) {
+        if (g_year_thread_on) threadWaitForExit(&g_year_thread), threadClose(&g_year_thread);
+        g_year_thread_on = false;
+        snprintf(g_year_want, sizeof g_year_want, "%s", t->album_id);
+        g_year_busy = true;
+        if (R_SUCCEEDED(threadCreate(&g_year_thread, yearMain, NULL, NULL, 0x10000, 0x2D, -2)) &&
+            R_SUCCEEDED(threadStart(&g_year_thread)))
+            g_year_thread_on = true;
+        else {
+            g_year_busy = false;
+            snprintf(g_year_album, sizeof g_year_album, "%s", t->album_id);  // no retry every frame
+            g_year = 0;
+        }
+    }
+    if (t->album_id[0] && !strcmp(t->album_id, g_year_album) && g_year)
+        snprintf(buf, n, "%s  \xc2\xb7  %d", t->subtitle, g_year);
+    else snprintf(buf, n, "%s", t->subtitle);
+    return buf;
+}
+
+// Full-screen player and lyric player: the track's title, then "artist · album · year", each a
+// link (the title opens its album with the track picked out). The cursor reaches them with Up
+// from the timeline; g_full_link is the one it is on (0 title, 1 artist, 2 album), -1 none.
+static int g_full_link = -1;
+typedef struct { int x, y, w, h; } LinkBox;
+static int fullYear(const Item *t)
+{
+    char buf[300];
+    trackSubYear(t, buf, sizeof buf);  // (asks for the year if it isn't known yet)
+    return t->album_id[0] && !strcmp(t->album_id, g_year_album) ? g_year : 0;
+}
+// Lays the lines out in box[] (w 0: not a link); draws them too if draw.
+static void fullLinks(const Item *t, int x, int ty, int tpx, int sy, int spx, int maxw, bool draw, LinkBox box[3])
+{
+    const char *title = t->id[0] ? t->title : "Nothing playing";
+    int tw = gfxTextWidth(tpx, FONT_BOLD, title);
+    box[0] = (LinkBox){x, ty, t->album_id[0] ? (tw < maxw ? tw : maxw) : 0, tpx * 5 / 4};
+    if (draw) gfxTextFit(x, ty, tpx, FONT_BOLD, C_TEXT, title, maxw);
+    box[1] = box[2] = (LinkBox){x, sy, 0, spx * 5 / 4};
+    if (!t->id[0]) return;
+    const char *sep = "  \xc2\xb7  ";
+    int sepw = gfxTextWidth(spx, FONT_REGULAR, sep), aw = gfxTextWidth(spx, FONT_REGULAR, t->artist);
+    if (aw > maxw / 2 && t->album[0]) aw = maxw / 2;
+    if (aw > maxw) aw = maxw;
+    if (draw) gfxTextFit(x, sy, spx, FONT_REGULAR, C_DIM, t->artist, aw);
+    box[1].w = t->artist_id[0] ? aw : 0;
+    if (!t->album[0]) return;
+    int ax = x + aw + sepw, year = fullYear(t);
+    char ys[24] = "";
+    if (year) snprintf(ys, sizeof ys, "%s%d", sep, year);
+    int yw = year ? gfxTextWidth(spx, FONT_REGULAR, ys) : 0;
+    int bw = gfxTextWidth(spx, FONT_REGULAR, t->album), room = maxw - (ax - x) - yw;
+    if (bw > room) bw = room;
+    if (bw < 20) return;
+    if (draw) {
+        gfxText(x + aw, sy, spx, FONT_REGULAR, C_DIM, sep);
+        gfxTextFit(ax, sy, spx, FONT_REGULAR, C_DIM, t->album, bw);
+        if (year) gfxText(ax + bw, sy, spx, FONT_REGULAR, C_DIM, ys);
+    }
+    box[2] = (LinkBox){ax, sy, t->album_id[0] ? bw : 0, spx * 5 / 4};
+}
+// Each frame, over the still part: the cursor's ring (the words drawn again on top) and the taps.
+static void fullLinksLive(const Item *t, const LinkBox box[3], int tpx, int spx, uint32_t bg)
+{
+    for (int i = 0; i < 3; i++) {
+        const LinkBox *b = &box[i];
+        if (b->w <= 0) continue;
+        if (g_full_link == i && g_focus_bar) {
+            bgOfRing = bg;
+            focusRing(b->x - 10, b->y - 4, b->w + 20, b->h + 8, PILL_R);
+            gfxTextFit(b->x, b->y, i ? spx : tpx, i ? FONT_REGULAR : FONT_BOLD, C_TEXT,
+                       i == 0 ? t->title : i == 1 ? t->artist : t->album, b->w);
+        }
+        hit(b->x - 10, b->y - 8, b->w + 20, b->h + 16, ACT_FULL_LINK, i);
+    }
 }
 
 static void drawBars(int x, int y, int w, int h, int bands, bool mirror, uint32_t tint)
@@ -3189,14 +3690,21 @@ static void drawPlayer(void)
         uint64_t nums[] = {(uint64_t)st, (uint64_t)ps.index, (uint64_t)ps.count + ((uint64_t)ps.from_queue << 32), tint,
                            (uint64_t)(uintptr_t)big.rgba};
         for (int i = 0; i < 5; i++) key = (key ^ nums[i]) * 1099511628211ull;
+        key = (key ^ (uint64_t)fullYear(&ps.track)) * 1099511628211ull;
     }
+    LinkBox links[3];
+    bool linked = ps.state != PLAYER_ERROR && ps.state != PLAYER_LOADING;
     if (!have || !gfxSnapshotRestore(key)) {
         gfxGradient(0, 0, SCREEN_W, SCREEN_H, mix(tint, C_BG, 150), C_BG);
         if (have) gfxImage(cx0, cy0, cs, cs, big.rgba, big.w, big.h);
         else drawArt(ps.track.cover, cx0, cy0, cs, false);
-        gfxTextFit(x, 130, 42, FONT_BOLD, C_TEXT, ps.track.id[0] ? ps.track.title : "Nothing playing", w);
-        if (ps.state == PLAYER_ERROR) gfxTextFit(x, 192, 22, FONT_REGULAR, C_ERR, ps.error, w);
-        else gfxTextFit(x, 192, 24, FONT_REGULAR, C_DIM, ps.state == PLAYER_LOADING ? "Loading..." : ps.track.subtitle, w);
+        if (linked) {
+            fullLinks(&ps.track, x, 130, 42, 192, 24, w, true, links);
+        } else {
+            gfxTextFit(x, 130, 42, FONT_BOLD, C_TEXT, ps.track.id[0] ? ps.track.title : "Nothing playing", w);
+            if (ps.state == PLAYER_ERROR) gfxTextFit(x, 192, 22, FONT_REGULAR, C_ERR, ps.error, w);
+            else gfxTextFit(x, 192, 24, FONT_REGULAR, C_DIM, "Loading...", w);
+        }
         if (ps.from_queue) {
             gfxText(x, 236, 18, FONT_REGULAR, C_DIM, "Playing from your queue");
         } else if (ps.count > 1) {
@@ -3207,12 +3715,16 @@ static void drawPlayer(void)
         }
         if (have) gfxSnapshotSave(key);  // without the cover it may still change (thumbnail arriving)
     }
-    int bkw = drawBackPill(30, 28, 40, RGB(40, 44, 56));
+    int bkw = drawBackPill(30, 30, 40, RGB(40, 44, 56));
     hit(20, 14, bkw + 20, 70, ACT_CLOSE, 0);
-    hitShape(30, 28, bkw, 40, PILL_R);
+    hitShape(30, 30, bkw, 40, PILL_R);
     hit(cx0, cy0, cs, cs, ACT_VIS, 0);
     hitShape(cx0, cy0, cs, cs, 0);
-    bool bar = g_focus_bar && g_screen == SCREEN_PLAYER;
+    if (linked) {
+        fullLinks(&ps.track, x, 130, 42, 192, 24, w, false, links);
+        fullLinksLive(&ps.track, links, 42, 24, bg);
+    }
+    bool bar = g_focus_bar && g_screen == SCREEN_PLAYER && g_full_link < 0;
     bgOfRing = bg;
     // The timeline, then Prev / Play / Next on a row of their own, then the other controls.
     const int seek_y = 310, row1 = 410, row2 = 512;
@@ -3472,18 +3984,19 @@ static void drawLyrics(void)
     for (const char *c = ps.track.id; *c; c++) key = (key ^ (unsigned char)*c) * 1099511628211ull;
     for (const char *c = ps.track.title; *c; c++) key = (key ^ (unsigned char)*c) * 1099511628211ull;
     key = (key ^ tint ^ (uint64_t)(uintptr_t)big.rgba) * 1099511628211ull;
+    key = (key ^ (uint64_t)fullYear(&ps.track)) * 1099511628211ull;
+    LinkBox links[3];
     if (!have || !gfxSnapshotRestore(key)) {
         gfxGradient(0, 0, SCREEN_W, SCREEN_H, top, C_BG);
         if (have) gfxImage(cx0, cy0, cs, cs, big.rgba, big.w, big.h);
         else drawArt(ps.track.cover, cx0, cy0, cs, false);
         // Title and artist on two lines, level with the top of the cover.
-        gfxTextFit(LYR_X, cy0 - 6, 36, FONT_BOLD, C_TEXT, ps.track.id[0] ? ps.track.title : "Nothing playing", LYR_W);
-        gfxTextFit(LYR_X, cy0 + 44, 22, FONT_REGULAR, C_DIM, ps.track.subtitle, LYR_W);
+        fullLinks(&ps.track, LYR_X, cy0 - 6, 36, cy0 + 44, 22, LYR_W, true, links);
         if (have) gfxSnapshotSave(key);
     }
-    int bkw = drawBackPill(30, 28, 40, RGB(40, 44, 56));
+    int bkw = drawBackPill(30, 30, 40, RGB(40, 44, 56));
     hit(20, 14, bkw + 20, 70, ACT_CLOSE, 0);
-    hitShape(30, 28, bkw, 40, PILL_R);
+    hitShape(30, 30, bkw, 40, PILL_R);
 
     // The lyrics.
     lyricsWant(ps.track.id);
@@ -3550,7 +4063,9 @@ static void drawLyrics(void)
     lyricsRelease();
 
     // The timeline, then the controls in the bar's order.
-    bool bar = g_focus_bar && g_screen == SCREEN_LYRICS;
+    fullLinks(&ps.track, LYR_X, cy0 - 6, 36, cy0 + 44, 22, LYR_W, false, links);
+    fullLinksLive(&ps.track, links, 36, 22, lyricBg(top, cy0 + 30));
+    bool bar = g_focus_bar && g_screen == SCREEN_LYRICS && g_full_link < 0;
     uint32_t bg = lyricBg(top, 664);
     bgOfRing = bg;
     const int tx = 90, tw = 1100, ty = 590;
@@ -3698,10 +4213,62 @@ static void drawAmbientVis(const PlayerStatus *ps, bool fresh)
 
 static bool g_vis_fresh;  // defined below: true on a visualiser's first frame
 static u64 g_vis_name_at;  // when the style's name label was last brought up
+static bool g_vis_quiet;  // the visualiser was opened from the phone: no name label on the TV (Luke)
+
+// Visualiser shuffle: a new random order of every style, never starting with the one showing
+// (so no style plays twice in a row across rounds).
+static void vshufDeal(void)
+{
+    for (int i = 0; i < VIS_STYLES; i++) g_vshuf_order[i] = i;
+    for (int i = VIS_STYLES - 1; i > 0; i--) {
+        int j = (int)(randomGet64() % (u64)(i + 1)), t = g_vshuf_order[i];
+        g_vshuf_order[i] = g_vshuf_order[j];
+        g_vshuf_order[j] = t;
+    }
+    if (VIS_STYLES > 1 && g_vshuf_order[0] == g_vis_style) {
+        int j = 1 + (int)(randomGet64() % (u64)(VIS_STYLES - 1)), t = g_vshuf_order[0];
+        g_vshuf_order[0] = g_vshuf_order[j];
+        g_vshuf_order[j] = t;
+    }
+    g_vshuf_pos = 0;
+}
+
+// Turns shuffle on: the style showing counts as the first of this round.
+static void vshufStart(void)
+{
+    g_vshuf_on = true;
+    vshufDeal();
+    for (int i = 0; i < VIS_STYLES; i++)
+        if (g_vshuf_order[i] == g_vis_style) {
+            g_vshuf_order[i] = g_vshuf_order[0];
+            g_vshuf_order[0] = g_vis_style;
+        }
+    g_vshuf_pos = 1;
+    g_vshuf_t = 0;
+    LOG("ui: visualiser shuffle on, every %d min", g_vshuf_min);
+}
+
+// The next style in this round (a new round when it's used up), named briefly at the top.
+static void vshufNext(void)
+{
+    if (g_vshuf_pos >= VIS_STYLES) vshufDeal();
+    g_vis_style = g_vshuf_order[g_vshuf_pos++];
+    g_vshuf_t = 0;
+    g_vis_fresh = true;
+    g_vis_name_at = armGetSystemTick();
+    LOG("ui: visualiser shuffle -> %s", visStyleName(g_vis_style));
+}
 
 // Left/Right (and Up/Down) on a visualiser: the next or previous style, named briefly at the top.
+// While shuffling, Right/Down skip to the next one in the shuffle (and Left/Up step as usual).
 static void visStep(int step)
 {
+    if (g_vshuf_on && step > 0) {
+        vshufNext();
+        g_vis_ui_until = 0;
+        return;
+    }
+    g_vshuf_t = 0;
     g_vis_style = (g_vis_style + step + VIS_STYLES) % VIS_STYLES;
     g_vis_fresh = true;
     g_vis_ui_until = 0;
@@ -3720,7 +4287,10 @@ static void drawVisName(void)
     int w = 276, h = 72, x = (SCREEN_W - w) / 2, y = 24;
     gfxLayerBegin(x, y, w, h);
     gfxRoundRect(x, y, w, h, 16, C_PANEL);
-    gfxTextC(x, y + 3, w, 44, 24, FONT_BOLD, C_TEXT, visStyleName(g_vis_style));
+    if (g_vshuf_on) {
+        gfxTextC(x, y + 1, w, 36, 24, FONT_BOLD, C_TEXT, visStyleName(g_vis_style));
+        gfxTextC(x, y + 31, w, 18, 13, FONT_BOLD, C_ACCENT, "CYCLE");
+    } else gfxTextC(x, y + 3, w, 44, 24, FONT_BOLD, C_TEXT, visStyleName(g_vis_style));
     gfxTriF(x + 24, y + 31, x + 34, y + 23, x + 34, y + 39, C_DIM);
     gfxTriF(x + w - 24, y + 31, x + w - 34, y + 23, x + w - 34, y + 39, C_DIM);
     for (int i = 0; i < VIS_STYLES; i++) {
@@ -3731,14 +4301,19 @@ static void drawVisName(void)
     gfxLayerEnd((int)(238.f * opacity));
 }
 
-// A now playing card for 6 s when the track changes (or the visualiser opens): cover, title, artist.
-// It fades in and out like the other notifications.
+// A now playing card for 6 s when a new track starts: cover, title, artist. Only then: not when
+// the style changes or the visualiser opens on the same track (Luke). It fades in and out like the
+// other notifications.
 static void drawVisCard(const PlayerStatus *ps, bool fresh)
 {
+    (void)fresh;
     u64 now = armGetSystemTick();
-    if (fresh || strcmp(g_vis_track, ps->track.id) != 0) {
+    if (strcmp(g_vis_track, ps->track.id) != 0) {
+        // timed from the track's start, so a track already playing when the visualiser opens
+        // (or the style changes) doesn't bring the card up
         snprintf(g_vis_track, sizeof g_vis_track, "%s", ps->track.id);
-        g_vis_title_at = now;
+        double in = ps->position > 0 ? ps->position : 0;
+        g_vis_title_at = in < 6 ? now - armNsToTicks((u64)(in * 1e9)) : 0;
     }
     float age = armTicksToNs(now - g_vis_title_at) / 1e9f;
     const float SHOW = 6.f, OUT = 0.25f;
@@ -3754,6 +4329,7 @@ static void drawVisCard(const PlayerStatus *ps, bool fresh)
     int w = 2 * pad + art + gap + text, h = art + 2 * pad;
     int x = (SCREEN_W - w) / 2, y = SCREEN_H - 24 - h;
     if (a < 1.f) gfxLayerBegin(x, y, w, h);
+    gfxPatchSave(x, y, w, h);
     gfxRoundRect(x, y, w, h, 12, RGB(28, 31, 40));
     drawArt(ps->track.cover, x + pad, y + pad, art, false);
     int tx = x + pad + art + gap;
@@ -3763,31 +4339,63 @@ static void drawVisCard(const PlayerStatus *ps, bool fresh)
     if (a < 1.f) gfxLayerEnd((int)(a * 255));
 }
 
-static void drawVis(bool fresh)
+static bool visNative(void)  // drawn at the full canvas size, not 1080p
 {
     int scene = g_vis_style - 2;
-    bool native = g_vis_style == 1 || scene == AMBIENT_WAVE || scene == AMBIENT_TERRAIN ||
-                  scene == AMBIENT_JELLIES || scene == AMBIENT_COMETS;
-    gfxSetLowRes(!native);
-    if (fresh) LOG("visualiser: %s at %dx%d", visStyleName(g_vis_style), gfxCanvasW(), gfxCanvasH());
+    // (Orbit with lyrics over it ran at about 40 fps at 4K, so then it draws at 1080p)
+    return (g_vis_style == 1 && !g_vis_lyrics) || scene == AMBIENT_WAVE || scene == AMBIENT_TERRAIN || scene == AMBIENT_JELLIES ||
+           scene == AMBIENT_COMETS;
+}
+
+static void drawVis(bool fresh)
+{
     PlayerStatus ps;
     playerStatus(&ps);
+    // Shuffle: the next style after g_vshuf_min minutes here, or ("Per song") when the track changes.
+    // It starts this frame as a fresh style.
+    static char vshuf_track[64];
+    bool new_track = strcmp(vshuf_track, ps.track.id) != 0;
+    if (g_screen == SCREEN_VIS) snprintf(vshuf_track, sizeof vshuf_track, "%s", ps.track.id);
+    if (g_vshuf_on && g_screen == SCREEN_VIS && !fresh) {
+        g_vshuf_t += g_dt;
+        if (g_vshuf_min ? g_vshuf_t >= g_vshuf_min * 60.f : new_track && ps.track.id[0]) {
+            vshufNext();
+            fresh = true;
+        }
+    }
+    static int was_native = -1;  // Orbit changes resolution when lyrics go on or off: start it afresh
+    if (was_native != (int)visNative()) fresh = true;
+    was_native = visNative();
+    gfxSetLowRes(!visNative());
+    if (fresh) LOG("visualiser: %s at %dx%d", visStyleName(g_vis_style), gfxCanvasW(), gfxCanvasH());
+    // Styles that fade the last frame into trails get back what the lyrics, cards and labels
+    // covered first, so those don't smear (the rest redraw everything).
+    int scene = g_vis_style - 2;
+    bool trails = g_vis_style <= 1 || scene == AMBIENT_WARP || scene == AMBIENT_WAVE || scene == AMBIENT_FIREFLIES;
+    if (trails && !fresh) gfxPatchRestore();
+    else gfxPatchDrop();
     if (g_vis_style == 1) drawOrbitVis(&ps, fresh);
     else if (g_vis_style >= 2) drawAmbientVis(&ps, fresh);
     else drawBarsVis(&ps, fresh);
+    if (trails) gfxPatchBegin();  // until the frame ends (toasts too)
     drawVisLyrics(&ps);
     if (ps.state != PLAYER_STOPPED) drawVisCard(&ps, fresh);
     hit(0, 0, SCREEN_W, SCREEN_H, ACT_VIS_UI, 0);
     if (armGetSystemTick() >= g_vis_ui_until) drawVisName();
     if (armGetSystemTick() < g_vis_ui_until) {
-        const int gap = 8, slots = VIS_STYLES + 1;
+        const int gap = 8, slots = VIS_STYLES + 2;
         int stride = (SCREEN_W - 32) / slots;
         int w = stride - gap, left = (SCREEN_W - slots * stride + gap) / 2;
+        gfxPatchSave(0, 14, SCREEN_W, 62);
         for (int i = 0; i < slots; i++) {
-            bool close = i == VIS_STYLES, cur = i == g_vis_style;
+            // The styles, then Shuffle (lit while on, with the style showing), then Close.
+            bool close = i == VIS_STYLES + 1, shuf = i == VIS_SHUFFLE;
+            bool cur = shuf ? g_vshuf_on : !close && i == g_vis_style;
             int x = left + i * stride;
             gfxRoundRect(x, 20, w, 50, PILL_R, cur ? C_ACCENT : C_SEL);
-            gfxTextC(x, 20, w, 50, 20, FONT_BOLD, cur ? C_ON_ACCENT : C_TEXT, close ? "Close" : visStyleName(i));
+            if (g_vshuf_on && !shuf && !close && i == g_vis_style) gfxRoundRect(x + 2, 22, w - 4, 46, PILL_R - 2, C_ACCENT_DARK);
+            gfxTextC(x, 20, w, 50, w < 100 ? 18 : 20, FONT_BOLD, cur ? C_ON_ACCENT : C_TEXT,
+                     close ? "Close" : shuf ? "Cycle" : visStyleName(i));
             hit(x, 14, w, 62, close ? ACT_CLOSE : ACT_VIS_STYLE, close ? 0 : i);
             hitShape(x, 20, w, 50, PILL_R);
         }
@@ -3912,10 +4520,10 @@ static void eqSlotStep(int m)
         eqApply();
     }
     saveSettings();
-    LOG("ui: %s eq %s", m ? "docked" : "handheld", eqSlotName(m));
+    LOG("ui: %s eq %s", EQ_SLOT_LABEL[m], eqSlotName(m));
 }
 
-// Docked or undocked: the equaliser for that. Called every frame; looks twice a second.
+// Docked, undocked or headphones: the equaliser for that. Called every frame; looks twice a second.
 static void eqModeCheck(void)
 {
     static u64 last;
@@ -3929,7 +4537,7 @@ static void eqModeCheck(void)
     g_eq_on = g_eqm[m].on;
     memcpy(g_eq, g_eqm[m].db, sizeof g_eq);
     eqApply();
-    LOG("ui: %s: equaliser %s", m ? "docked" : "handheld", eqSlotName(m));
+    LOG("ui: %s: equaliser %s", EQ_SLOT_LABEL[m], eqSlotName(m));
 }
 
 static void eqSetBand(int band, float db)
@@ -3949,10 +4557,10 @@ static float eqDbFromY(int y) { return EQ_MAX_DB - (float)(y - EQ_TOP) * (2 * EQ
 static void drawEq(void)
 {
     gfxClear(C_BG);
-    int bkw = drawBackPill(26, 28, 40, C_SEL);
+    int bkw = drawBackPill(26, 30, 40, C_SEL);
     hit(16, 16, bkw + 20, 64, ACT_EQ_BACK, 0);
-    hitShape(26, 28, bkw, 40, PILL_R);
-    gfxText(26 + bkw + 16, 26, 34, FONT_BOLD, C_TEXT, "Equaliser");
+    hitShape(26, 30, bkw, 40, PILL_R);
+    gfxTextV(26 + bkw + 16, 30, 40, 34, FONT_BOLD, C_TEXT, "Equaliser");
 
     // On/off (a switch, as in Settings)
     bool row_on = !g_focus_bar;
@@ -4280,6 +4888,7 @@ static void queueActivate(int k)
 
 static void popOpen(int kind, const Item *it)
 {
+    g_confirm_bg = g_confirm_logout = false;  // (the caller sets the one it is)
     g_pop = kind;
     g_pop_sel = 0;
     g_pop_item = *it;
@@ -4317,15 +4926,31 @@ static void popForQueue(int k)
     popOpen(POP_QITEM, &it);
 }
 
-static const char *const POP_Q_ROWS[] = {"Play", "Move up", "Move down", "Remove", "Play next", "Cancel"};
+// Opens the artist's radio as a page and plays it from the top when it loads.
+static void artistRadio(const char *artist_id, const char *name, const char *cover)
+{
+    char title[200], arg[80];
+    snprintf(title, sizeof title, "%s radio", name);
+    snprintf(arg, sizeof arg, "a:%s", artist_id);
+    openView(title, JOB_RADIO, arg, false);
+    View *nv = &g_views[g_view_count - 1];
+    snprintf(nv->cover, sizeof nv->cover, "%s", cover);
+    snprintf(nv->sub, sizeof nv->sub, "Music like %s", name);
+    nv->autoplay = true;
+    g_focus_list = true;
+    LOG("ui: artist radio %s", artist_id);
+}
+
+static const char *const POP_Q_ROWS[] = {"Play", "Move", "Remove", "Play next", "Cancel"};
 // POP_ADD's rows for g_pop_item: their PR_ ids and words; returns how many.
-enum { PR_NEXT, PR_QUEUE, PR_RADIO, PR_ARTIST, PR_ALBUM, PR_LIKE, PR_PLAYLIST, PR_BIO, PR_UP, PR_DOWN, PR_REMOVE,
-       PR_RENAME, PR_DELETE, PR_CANCEL, PR_MAX };
+enum { PR_NEXT, PR_QUEUE, PR_RADIO, PR_ARTIST, PR_ALBUM, PR_LIKE, PR_PLAYLIST, PR_BIO, PR_MOVE, PR_REMOVE,
+       PR_RENAME, PR_DELETE, PR_CANCEL, PR_ARADIO, PR_MAX };
 static int popAddRows(int *ids, const char **rows)
 {
     const Item *it = &g_pop_item;
     int n = 0;
     if (it->kind == ITEM_ARTIST) {  // an artist: like it, or its bio
+        ids[n] = PR_ARADIO, rows[n++] = "Artist radio";
         ids[n] = PR_LIKE, rows[n++] = tidalIsFav(ITEM_ARTIST, it->id) ? "Unlike artist" : "Like artist";
         ids[n] = PR_BIO, rows[n++] = "Artist bio";
         ids[n] = PR_CANCEL, rows[n++] = "Cancel";
@@ -4344,8 +4969,7 @@ static int popAddRows(int *ids, const char **rows)
     if (it->kind == ITEM_TRACK && g_pop_pl[0]) {
         const View *v = g_pop_view < g_view_count ? &g_views[g_pop_view] : NULL;
         int cnt = v ? v->list.count : 0;
-        if (g_pop_movable && g_pop_vi > 0) ids[n] = PR_UP, rows[n++] = "Move up";
-        if (g_pop_movable && g_pop_vi < cnt - 1) ids[n] = PR_DOWN, rows[n++] = "Move down";
+        if (g_pop_movable && cnt > 1) ids[n] = PR_MOVE, rows[n++] = "Move";
         ids[n] = PR_REMOVE, rows[n++] = "Remove from playlist";
     }
     if (own) {
@@ -4359,7 +4983,7 @@ static int popRows(void)
 {
     int ids[PR_MAX];
     const char *rows[PR_MAX];
-    return g_pop == POP_ADD ? popAddRows(ids, rows) : g_pop == POP_CONFIRM ? 2 : 6;
+    return g_pop == POP_ADD ? popAddRows(ids, rows) : g_pop == POP_CONFIRM ? 2 : g_pop == POP_ACCOUNTS ? g_acct_n + 2 : 5;
 }
 
 // The track g_pop_vi of view g_pop_view, if it is still the one the popup was for.
@@ -4384,6 +5008,11 @@ static void plTrackEdit(int dir)
     j.item = v->list.items[i];
     snprintf(j.pl, sizeof j.pl, "%s", g_pop_pl);
     if (dir == 0) {
+        snprintf(g_undo_pl, sizeof g_undo_pl, "%s", g_pop_pl);
+        g_undo_vi = i, g_undo_ord = pos;
+        char m[300];
+        snprintf(m, sizeof m, "Removed %s", v->list.items[i].title);
+        undoOffer(UNDO_PL, &v->list.items[i], m);
         memmove(&v->list.items[i], &v->list.items[i + 1], sizeof(Item) * (size_t)(v->list.count - i - 1));
         v->list.count--;
         if (v->list.total > 0) v->list.total--;
@@ -4403,6 +5032,43 @@ static void plTrackEdit(int dir)
     }
     doPost(&j);
     LOG("ui: playlist edit %d at %d", dir, pos);
+}
+
+// ZR (or a tap) on an undo toast.
+static void undoRun(void)
+{
+    int k = g_undo;
+    g_undo = UNDO_NONE;
+    g_toast_until = 0;
+    LOG("ui: undo %d", k);
+    if (k == UNDO_QUEUE) {
+        toast(playerQueueUndo() ? "Queue put back" : "Can't undo: the track has changed");
+    } else if (k == UNDO_LIKE) {
+        if (!tidalIsFav(g_undo_item.kind, g_undo_item.id)) likeToggle(&g_undo_item);  // (says "Added to ...")
+    } else if (k == UNDO_PL) {
+        DoJob j = {.kind = DO_PL_EDIT, .op = PLE_INSERT};
+        j.item = g_undo_item;
+        snprintf(j.pl, sizeof j.pl, "%s", g_undo_pl);
+        doPost(&j);
+        // Back in the page too, if it is still open.
+        for (int vi = g_view_count - 1; vi >= 0; vi--) {
+            View *v = &g_views[vi];
+            if (v->job != JOB_PLAYLIST || strcmp(v->arg, g_undo_pl) != 0) continue;
+            if (g_undo_vi > v->list.count) break;
+            Item *grown = realloc(v->list.items, sizeof(Item) * (size_t)(v->list.count + 1));
+            if (!grown) break;
+            v->list.items = grown;
+            memmove(&v->list.items[g_undo_vi + 1], &v->list.items[g_undo_vi],
+                    sizeof(Item) * (size_t)(v->list.count - g_undo_vi));
+            for (int q = 0; q < v->list.count + 1; q++)
+                if (q != g_undo_vi && v->list.items[q].order >= g_undo_ord) v->list.items[q].order++;
+            v->list.items[g_undo_vi] = g_undo_item;
+            v->list.items[g_undo_vi].order = g_undo_ord;
+            v->list.count++;
+            if (v->list.total > 0) v->list.total++;
+            break;
+        }
+    }
 }
 
 // The playlist being renamed (from its popup) and its new name.
@@ -4449,6 +5115,30 @@ static void pickOpen(const Item *it);
 static float g_pop_a;  // fade
 static int g_pop_shown;  // the kind on screen (still there while it fades out)
 
+// Signs in a remembered account straight away (Switch user), or says why not.
+static void switchAccount(long long id, bool from_phone)
+{
+    char name[96] = "";
+    for (int i = 0; i < g_acct_n; i++)
+        if (g_accts[i].id == id) snprintf(name, sizeof name, "%s", g_accts[i].name);
+    finishAccountJobs();
+    int r = g_switch_result = tidalSwitchTo(id);  // (nothing changes unless it worked)
+    char msg[200];
+    if (r > 0) {
+        g_acct_switched = true;
+        snprintf(msg, sizeof msg, "Switched to %s", name[0] ? name : "that account");
+    } else if (r < 0) {  // TIDAL signed them out: sign them in again, here (the phone does its own)
+        snprintf(msg, sizeof msg, "TIDAL signed %s out: sign in again", name[0] ? name : "that account");
+        if (!from_phone) {
+            g_login_from_settings = true;
+            startLogin(false);
+        }
+    } else {
+        snprintf(msg, sizeof msg, "Couldn't switch: try again");
+    }
+    toast(msg);
+}
+
 static void popPick(int row)
 {
     int kind = g_pop;
@@ -4461,7 +5151,13 @@ static void popPick(int row)
         int n = popAddRows(ids, rows);
         if (row >= 0 && row < n) pr = ids[row];
     }
-    if (pr == PR_RADIO) {
+    if (pr == PR_ARADIO) {
+        char id[64], name[160], cover[64];
+        snprintf(id, sizeof id, "%s", g_pop_item.id);
+        snprintf(name, sizeof name, "%s", g_pop_item.title);
+        snprintf(cover, sizeof cover, "%s", g_pop_item.cover);
+        artistRadio(id, name, cover);
+    } else if (pr == PR_RADIO) {
         char title[200];
         snprintf(title, sizeof title, "%s radio", g_pop_item.title);
         char cover[64];
@@ -4495,14 +5191,32 @@ static void popPick(int row)
         char *comma = artist ? NULL : strchr(name, ',');  // the main artist of "A, B"
         if (comma) *comma = 0;
         textOpen(TEXT_BIO, artist ? it->id : it->artist_id, name, "Artist bio", artist ? it->cover : "");
-    } else if (pr == PR_UP || pr == PR_DOWN || pr == PR_REMOVE) {
-        plTrackEdit(pr == PR_UP ? -1 : pr == PR_DOWN ? 1 : 0);
+    } else if (pr == PR_MOVE) {
+        moveStart(MOVE_PL);
+    } else if (pr == PR_REMOVE) {
+        plTrackEdit(0);
     } else if (pr == PR_RENAME) {
         plRenameAsk(&g_pop_item);
     } else if (pr == PR_DELETE) {
         popOpen(POP_CONFIRM, &g_pop_item);  // asks first, on Cancel
         g_confirm_logout = false;
         g_pop_sel = 1;
+    } else if (kind == POP_ACCOUNTS) {
+        if (row >= 0 && row < g_acct_n) {
+            g_settings_page = false;
+            switchAccount(g_accts[row].id, false);
+        } else if (row == g_acct_n) {  // Add account: a new sign-in
+            g_settings_page = false;
+            g_login_from_settings = true;
+            startLogin(false);
+        }
+    } else if (kind == POP_CONFIRM && g_confirm_bg) {
+        g_confirm_bg = false;
+        if (row == 0) {
+            char err[160] = "";
+            if (bgInstall(VERSION_STRING, err, sizeof err)) g_bg_on = true, toast("Background plugin installed: restart the console to start it");
+            else toast(err);
+        }
     } else if (kind == POP_CONFIRM && g_confirm_logout) {
         g_confirm_logout = false;
         if (row == 0) {
@@ -4551,17 +5265,14 @@ static void popPick(int row)
             playerQueueJump(g_pop_section, g_pop_index);
             g_q_sel = 0;
             g_q_scroll_target = 0;
-        } else if (row == 1 || row == 2) {
-            int d = row == 1 ? -1 : 1, n = playerQueueItems(g_pop_section, 0, NULL, 0);
-            if (g_pop_index + d >= 0 && g_pop_index + d < n) {
-                playerQueueMove(g_pop_section, g_pop_index, d);
-                g_q_sel = base + g_pop_index + d;
-            }
-        } else if (row == 3) {
+        } else if (row == 1) {
+            (void)base;
+            moveStart(MOVE_QUEUE);
+        } else if (row == 2) {
             playerQueueRemove(g_pop_section, g_pop_index);
             snprintf(msg, sizeof msg, "Removed %s", g_pop_item.title);
-            toast(msg);
-        } else if (row == 4 && playerQueueNext(g_pop_section, g_pop_index, g_pop_item.id)) {
+            undoOffer(UNDO_QUEUE, NULL, msg);
+        } else if (row == 3 && playerQueueNext(g_pop_section, g_pop_index, g_pop_item.id)) {
             g_q_sel = 0;
             g_q_scroll_target = 0;
             toast("Moved to play next");
@@ -4569,15 +5280,136 @@ static void popPick(int row)
     }
 }
 
+// Move mode (Luke): "Move" in a track's hold menu picks it up; up and down carry it through
+// the queue or playlist, A drops it there and B puts it back where it was.
+static void moveStart(int kind)
+{
+    if (kind == MOVE_QUEUE) {
+        if (playerQueueItems(g_pop_section, 0, NULL, 0) < 2) return;
+        g_move_sec = g_pop_section;
+        g_move_i = g_move_from = g_pop_index;
+        snprintf(g_move_id, sizeof g_move_id, "%s", g_pop_item.id);
+    } else {
+        View *v = popPlaylistView();
+        if (!v) return;
+        g_move_view = (int)(v - g_views);
+        g_move_i = g_move_from = g_pop_vi;
+        g_move_ord = v->list.items[g_pop_vi].order;
+        snprintf(g_move_pl, sizeof g_move_pl, "%s", g_pop_pl);
+        v->sel = g_pop_vi;
+    }
+    g_move = kind;
+    g_focus_list = true;
+    memset(g_mv_off, 0, sizeof g_mv_off);
+    g_mv_lift = (float)g_move_i;
+    g_mv_touch = false;
+    toast(g_touch_last ? "Drag it up or down, let go to drop" : "Moving: up and down to move it, A to drop, B to cancel");
+}
+
+// The queue moves on under a picked-up track (a song ends): find it again by its id, a row or
+// two away; once it is the one playing there is nothing left to move.
+static void moveFollow(void)
+{
+    if (g_move != MOVE_QUEUE) return;
+    Item near[5];
+    int from = g_move_i - 2 < 0 ? 0 : g_move_i - 2;
+    int n = playerQueueItems(g_move_sec, from, near, 5) - from, at = -1;  // (it returns the total)
+    if (n > 5) n = 5;
+    for (int k = 0; k < n && at < 0; k++)
+        if (!strcmp(near[k].id, g_move_id)) at = from + k;
+    if (at < 0) {
+        g_move = MOVE_NONE;
+        toast("That track is playing now");
+        return;
+    }
+    if (at != g_move_i) memset(g_mv_off, 0, sizeof g_mv_off), g_mv_lift += (float)(at - g_move_i), g_mv_to += at - g_move_i;
+    g_move_from += at - g_move_i;
+    g_move_i = at;
+    PlayerStatus ps;
+    playerStatus(&ps);
+    g_q_sel = (g_move_sec == QUEUE_USER ? 0 : ps.queue_count) + g_move_i;
+}
+
+static View *moveView(void)
+{
+    if (g_move_view >= g_view_count) return NULL;
+    View *v = &g_views[g_move_view];
+    return v->job == JOB_PLAYLIST && !strcmp(v->arg, g_move_pl) && g_move_i < v->list.count ? v : NULL;
+}
+
+static bool moveStepRaw(int d);
+// One row up or down; anim: the row it passes slides over (the d-pad; a drop has them in place)
+static bool moveStep(int d)
+{
+    int i = g_move_i;
+    if (!moveStepRaw(d)) return false;
+    if (i >= 0 && i < MOVE_MAX) g_mv_off[i] = (float)d;  // the passed row was drawn one slot over
+    return true;
+}
+static bool moveStepRaw(int d)
+{
+    if (g_move == MOVE_QUEUE) {
+        int n = playerQueueItems(g_move_sec, 0, NULL, 0);
+        if (g_move_i + d < 0 || g_move_i + d >= n) return false;
+        playerQueueMove(g_move_sec, g_move_i, d);
+        g_move_i += d;
+        PlayerStatus ps;
+        playerStatus(&ps);
+        g_q_sel = (g_move_sec == QUEUE_USER ? 0 : ps.queue_count) + g_move_i;
+        return true;
+    }
+    View *v = moveView();
+    if (!v) return g_move = MOVE_NONE, false;
+    int i = g_move_i, o = i + d;
+    if (o < 0 || o >= v->list.count) return false;
+    Item t = v->list.items[i];  // swapped here only; TIDAL gets one move when it is dropped
+    v->list.items[i] = v->list.items[o];
+    v->list.items[o] = t;
+    int ord = v->list.items[i].order;  // the places stay where they were
+    v->list.items[i].order = v->list.items[o].order;
+    v->list.items[o].order = ord;
+    v->sel = g_move_i = o;
+    return true;
+}
+
+static void moveEnd(bool drop)
+{
+    int kind = g_move;
+    if (!drop) {
+        while (g_move_i != g_move_from && moveStep(g_move_i > g_move_from ? -1 : 1)) {}
+        if (g_move) toast("Move cancelled");
+    } else if (kind == MOVE_PL && g_move_i != g_move_from) {
+        View *v = moveView();
+        if (v) {
+            DoJob j = {.kind = DO_PL_EDIT, .op = PLE_MOVE, .pos = g_move_ord};
+            j.item = v->list.items[g_move_i];
+            j.dir = j.item.order - g_move_ord;
+            snprintf(j.pl, sizeof j.pl, "%s", g_move_pl);
+            doPost(&j);
+            LOG("ui: playlist move %d by %d", g_move_ord, j.dir);
+        }
+    }
+    g_move = MOVE_NONE;
+}
+
 static void drawPopup(int kind, float a)
 {
     const char *add_rows[PR_MAX];
     int add_ids[PR_MAX];
     const char *const *rows = POP_Q_ROWS;
-    int n = 6;
-    static const char *const confirm_rows[] = {"Delete playlist", "Cancel"}, *const logout_rows[] = {"Log out", "Cancel"};
+    int n = 5;
+    static const char *const confirm_rows[] = {"Delete playlist", "Cancel"}, *const logout_rows[] = {"Log out", "Cancel"},
+                             *const bg_rows[] = {"Install", "Not now"};
     if (kind == POP_ADD) n = popAddRows(add_ids, add_rows), rows = add_rows;
-    if (kind == POP_CONFIRM) n = 2, rows = g_confirm_logout ? logout_rows : confirm_rows;
+    if (kind == POP_CONFIRM) n = 2, rows = g_confirm_bg ? bg_rows : g_confirm_logout ? logout_rows : confirm_rows;
+    const char *acct_rows[8];
+    if (kind == POP_ACCOUNTS) {
+        n = 0;
+        for (int i = 0; i < g_acct_n; i++) acct_rows[n++] = g_accts[i].name;
+        acct_rows[n++] = "Add account";
+        acct_rows[n++] = "Cancel";
+        rows = acct_rows;
+    }
     int w = 460, rh = n > 9 ? 46 : n > 6 ? 50 : 56, h = 104 + n * rh, x = (SCREEN_W - w) / 2,
         y = (SCREEN_H - h) / 2 - 20;
     gfxRectAlpha(0, 0, SCREEN_W, SCREEN_H, RGB(0, 0, 0), (int)(140 * a));
@@ -4589,7 +5421,9 @@ static void drawPopup(int kind, float a)
     drawArt(g_pop_item.cover, x + 20, y + 20, 56, false);
     gfxTextFit(x + 90, y + 22, 22, FONT_BOLD, C_TEXT, g_pop_item.title, w - 110);
     gfxTextFit(x + 90, y + 52, 17, FONT_REGULAR, kind == POP_CONFIRM ? C_TEXT : C_DIM,
-               kind == POP_CONFIRM ? (g_confirm_logout ? "You'll sign in again with the QR code."
+               kind == POP_ACCOUNTS ? "Pick an account, or add another." :
+               kind == POP_CONFIRM ? (g_confirm_bg ? "Music keeps playing when SW2Tide is closed and during games."
+                                      : g_confirm_logout ? "You'll sign in again with the QR code."
                                                        : "Delete this playlist? This can't be undone.")
                                    : g_pop_item.subtitle, w - 110);
     for (int i = 0; i < n; i++) {
@@ -4807,13 +5641,31 @@ static void drawQueue(void)
         if (last > n) last = n;
         static Item rows[16];
         int cnt = last - first > 16 ? 16 : last - first;
+        if (cnt < 0) cnt = 0;  // (a picked-up track is still drawn, below)
         if (cnt > 0) playerQueueItems(sec, first, rows, cnt);
-        for (int r = 0; r < cnt; r++) {
-            int i = first + r, k = base + i, y = oy + y0 + i * Q_ROW;
+        int lifted = g_move == MOVE_QUEUE && g_move_sec == sec ? g_move_i : -1;
+        static Item one;
+        for (int r = 0; r <= cnt; r++) {  // r == cnt: the picked-up track, last so it is on top
+            int i;
+            Item *it;
+            if (r == cnt) {
+                if (lifted < 0) break;
+                i = lifted;
+                if (i >= first && i < first + cnt) it = &rows[i - first];
+                else if (i < n && (playerQueueItems(sec, i, &one, 1), true)) it = &one;  // (it returns the total)
+                else break;
+            } else {
+                i = first + r;
+                if (i == lifted) continue;
+                it = &rows[r];
+            }
+            bool moving = i == lifted;
+            float off = moving ? moveLiftPos() - (float)i : g_move == MOVE_QUEUE && g_move_sec == sec ? moveRowOff(i) : 0;
+            int k = base + i, y = oy + y0 + i * Q_ROW + (int)lroundf(off * Q_ROW);
             if (y + Q_ROW < Q_TOP - 10 || y > Q_BOTTOM) continue;
-            Item *it = &rows[r];
             bool sel = k == g_q_sel && focus;
-            if (sel) gfxRoundRect(Q_X - 10, y, Q_W + 20, Q_ROW - 6, 10, C_ACCENT_DARK);
+            if (moving) moveLifted(Q_X - 10, y, Q_W + 20, Q_ROW - 6);
+            else if (sel) gfxRoundRect(Q_X - 10, y, Q_W + 20, Q_ROW - 6, 10, C_ACCENT_DARK);
             float hf = sel ? holdFrac() : 0;
             if (hf > 0) gfxRoundRect(Q_X, y + Q_ROW - 13, (int)(Q_W * hf), 4, 2, C_ACCENT);
             drawArt(it->cover, Q_X, y + 5, 52, false);
@@ -4828,20 +5680,21 @@ static void drawQueue(void)
                 heartShape(Q_X + Q_W - dw - (dw ? 15 : 8), y + 28.f, 12, 2.f, true, C_ACCENT);
                 dw += dw ? 24 : 20;
             }
-            gfxTextFit(Q_X + 68, y + 6, 21, FONT_REGULAR, C_TEXT, it->title, Q_W - 90 - dw);
+            gfxTextFit(Q_X + 68, y + 6, 21, FONT_REGULAR, ps.track.id[0] && !strcmp(ps.track.id, it->id) ? C_ACCENT : C_TEXT, it->title, Q_W - 90 - dw);
             gfxTextFit(Q_X + 68, y + 34, 16, FONT_REGULAR, C_DIM, it->subtitle, Q_W - 90 - dw);
             if (y + Q_ROW > Q_TOP && y < Q_BOTTOM) hit(Q_X - 10, y, Q_W + 20, Q_ROW - 6, ACT_Q_ITEM, k);
             if (y + Q_ROW > Q_TOP && y < Q_BOTTOM) hitShape(Q_X - 10, y, Q_W + 20, Q_ROW - 6, 10);
+            if (g_move == MOVE_QUEUE && !moving) gfxRectAlpha(Q_X - 10, y, Q_W + 20, Q_ROW - 6, C_BG, 130);
         }
     }
     edgeFades(Q_X - 20, Q_W + 40, Q_TOP - 6, 610, g_q_scroll, maxs);
     // Header over the rows scrolled under it.
     gfxRect(0, 0, SCREEN_W, Q_TOP - 6, C_BG);
     hit(0, 0, SCREEN_W, Q_TOP - 6, ACT_NONE, 0);
-    int bkw = drawBackPill(26, 28, 40, C_SEL);
+    int bkw = drawBackPill(26, 30, 40, C_SEL);
     hit(16, 16, bkw + 20, 64, ACT_Q_BACK, 0);
-    hitShape(26, 28, bkw, 40, PILL_R);
-    gfxText(26 + bkw + 16, 26, 34, FONT_BOLD, C_TEXT, "Queue");
+    hitShape(26, 30, bkw, 40, PILL_R);
+    gfxTextV(26 + bkw + 16, 30, 40, 34, FONT_BOLD, C_TEXT, "Queue");
     if (total) {  // the queue and the rest of the list; the track playing goes on
         const char *cl = "Clear queue";
         int cw = gfxTextWidth(18, FONT_BOLD, cl) + 48, cx = Q_X + Q_W - cw;
@@ -5130,7 +5983,14 @@ static void drawArtistHero(View *v, int y)
         if (v->list.items[i].kind == ITEM_HEADER) pic = v->list.items[i].cover;
     drawArt(pic, x, y + 6, s, true);
     int tx = x + s + 28, w = LIST_X + LIST_W - tx;
-    gfxTextFit(tx, y + 4, 38, FONT_BOLD, C_TEXT, v->title, w - PAGE_LIKE_W - 16);
+    const int radio_w = 168;
+    gfxTextFit(tx, y + 4, 38, FONT_BOLD, C_TEXT, v->title, w - PAGE_LIKE_W - radio_w - 32);
+    {  // Artist radio, left of the heart
+        int rx = LIST_X + LIST_W - PAGE_LIKE_W - 16 - radio_w, ry = y + 8;
+        bgOfRing = C_BG;
+        bool f = g_focus_list && !g_focus_bar && g_art_radio && !g_bio_pop;
+        drawPillButton(rx, ry, radio_w, 40, "Artist radio", f, false, false, ACT_ART_RADIO, 0);
+    }
     {  // the artist's heart, at the end of the name's line
         int hx = LIST_X + LIST_W - PAGE_LIKE_W, hy = y + 8, hh = 40;
         bool liked = tidalIsFav(ITEM_ARTIST, v->arg);
@@ -5184,7 +6044,7 @@ static void drawBioPopup(View *v)
 {
     int x = LIST_X - 14, y = 22, w = LIST_W + 40, h = LIST_BOTTOM - 10 - y, padx = 30;
     hit(0, 0, SCREEN_W, SCREEN_H, ACT_BIO, 1);  // a tap outside closes
-    gfxRectAlpha(270, 0, SCREEN_W - 270, LIST_BOTTOM + 4, RGB(0, 0, 0), 150);
+    gfxRectAlpha(SIDEBAR_W, 0, SCREEN_W - SIDEBAR_W, LIST_BOTTOM + 4, RGB(0, 0, 0), 150);
     gfxRoundRect(x - 2, y - 2, w + 4, h + 4, 18, C_SEL);
     gfxRoundRect(x, y, w, h, 16, C_PANEL);
     hit(x, y, w, h, ACT_NONE, 0);
@@ -5303,12 +6163,21 @@ static void doAction(int act, int arg)
             g_focus_list = true, g_set_sel = SET_ROW_ACCOUNT, g_set_col = 1;
             break;
         }
+        g_acct_n = tidalAccounts(g_accts, 6);
+        if (g_acct_n > 0) {  // accounts signed in before: pick one, no new sign-in
+            Item it = {0};
+            snprintf(it.title, sizeof it.title, "Switch user");
+            popOpen(POP_ACCOUNTS, &it);
+            g_focus_list = true, g_set_sel = SET_ROW_ACCOUNT, g_set_col = 0;
+            break;
+        }
         g_settings_page = false;
         g_login_from_settings = true;  // B on the sign-in screen comes back here
         startLogin(false);
         break;
     case ACT_SETTING:
         g_focus_list = true;
+        g_set_tabs = false;
         if (g_set_sel != arg) g_set_col = 0;
         g_set_sel = arg;
         break;
@@ -5378,11 +6247,59 @@ static void doAction(int act, int arg)
         saveSettings();
         LOG("ui: crossfade %s, %d s", g_xfade_on ? "on" : "off", g_xfade_s);
         break;
+    case ACT_VSHUF:
+        g_focus_list = true;
+        g_set_sel = SET_ROW_VSHUF;
+        g_set_col = arg;
+        if (arg == 0) {  // the next interval; settable while the cycle is off too (Luke)
+            int k = 0;
+            for (int i = 0; i < VSHUF_MIN_COUNT; i++)
+                if (VSHUF_MINUTES[i] == g_vshuf_min) k = i;
+            g_vshuf_min = VSHUF_MINUTES[(k + 1) % VSHUF_MIN_COUNT];
+        } else if (g_vshuf_on) {
+            g_vshuf_on = false;
+        } else {
+            vshufStart();
+        }
+        saveSettings();
+        LOG("ui: visualiser cycle %s, %d min", g_vshuf_on ? "on" : "off", g_vshuf_min);
+        break;
     case ACT_VISLYR:
         g_focus_list = true;
         g_set_sel = SET_ROW_VISLYR;
         g_set_col = 0;
         g_vis_lyrics = !g_vis_lyrics;
+        saveSettings();
+        break;
+    case ACT_REMOTE:
+        g_focus_list = true;
+        g_set_sel = SET_ROW_REMOTE;
+        g_set_col = 0;
+        g_remote_on = !g_remote_on;
+        remoteSetEnabled(g_remote_on);
+        saveSettings();
+        LOG("ui: phone remote %s", g_remote_on ? "on" : "off");
+        break;
+    case ACT_BGPLUGIN: {
+        g_focus_list = true;
+        g_set_sel = SET_ROW_BG;
+        g_set_col = 0;
+        char err[160] = "";
+        if (!g_bg_on) {
+            if (bgInstall(VERSION_STRING, err, sizeof err)) g_bg_on = true, toast("Background plugin installed: restart the console to start it");
+            else toast(err);
+        } else {
+            if (bgUninstall(err, sizeof err)) g_bg_on = false, toast("Background plugin removed");
+            else toast(err);
+        }
+        break;
+    }
+    case ACT_BGPLAY:
+        if (!g_bg_on) break;
+        g_focus_list = true;
+        g_set_sel = SET_ROW_BGPLAY;
+        g_set_col = 0;
+        g_bg_play = !g_bg_play;
         saveSettings();
         break;
     case ACT_AUTOQUEUE:
@@ -5454,6 +6371,21 @@ static void doAction(int act, int arg)
             likeToggle(&it);
         }
         break;
+    case ACT_UNDO:
+        if (undoShowing()) undoRun();
+        break;
+    case ACT_ART_RADIO:
+        if (v && v->job == JOB_ARTIST && v->arg[0]) {
+            const char *pic = v->cover;
+            for (int i = 0; !pic[0] && i < v->list.count; i++)
+                if (v->list.items[i].kind == ITEM_HEADER) pic = v->list.items[i].cover;
+            char id[64], name[160], cover[64];
+            snprintf(id, sizeof id, "%s", v->arg);
+            snprintf(name, sizeof name, "%s", v->title);
+            snprintf(cover, sizeof cover, "%s", pic);
+            artistRadio(id, name, cover);
+        }
+        break;
     case ACT_BIO:  // the artist's bio panel: open it in a popup (arg 1: close the popup)
         if (arg == 1) {
             g_bio_pop = false;
@@ -5465,6 +6397,22 @@ static void doAction(int act, int arg)
         g_biop_scroll = g_biop_scroll_target = 0;
         g_auto_hold = 2.f;
         break;
+    case ACT_ALB_ARTIST: {
+        View *av = g_view_count && !g_settings_page ? &g_views[g_view_count - 1] : NULL;
+        const Item *t = albumArtistItem(av);
+        if (!t) break;
+        char name[96], id[24];
+        snprintf(name, sizeof name, "%s", t->artist);
+        char *comma = strchr(name, ',');  // the main artist of "A, B"
+        if (comma) *comma = 0;
+        snprintf(id, sizeof id, "%s", t->artist_id);
+        g_head_sel = -1;
+        g_alb_credits = false;
+        openView(name, JOB_ARTIST, id, false);
+        g_focus_list = true;
+        LOG("ui: artist %s from an album", name);
+        break;
+    }
     case ACT_INFO: {
         View *iv = g_view_count && !g_settings_page ? &g_views[g_view_count - 1] : NULL;
         if (iv && iv->job == JOB_ALBUM) {  // the credits take the tracks' place, and back
@@ -5479,7 +6427,7 @@ static void doAction(int act, int arg)
         playerQueueClear();
         g_q_head = false;
         g_q_sel = 0;
-        toast("Queue cleared");
+        undoOffer(UNDO_QUEUE, NULL, "Queue cleared");
         break;
     case ACT_Q_ITEM: queueActivate(arg); break;
     case ACT_POP_PICK: popPick(arg); break;
@@ -5529,6 +6477,42 @@ static void doAction(int act, int arg)
         lyricsRelease();
         break;
     }
+    case ACT_SET_TAB:  // a Settings category: its first row
+        if (arg >= 0 && arg < SET_TABS) {
+            if (settingTab(g_set_sel) != arg) g_set_scroll = g_set_scroll_target = 0;
+            g_set_sel = SET_TAB_ROWS[arg][0];
+            g_set_col = 0;
+            g_set_tab_sel = arg;
+            LOG("ui: settings tab %s", SET_TAB_NAMES[arg]);
+        }
+        break;
+    case ACT_FULL_LINK: {  // a full-screen player's title (its album, at it), artist or album
+        PlayerStatus ps;
+        playerStatus(&ps);
+        Item t = ps.track;
+        if (!t.id[0] || (arg == 1 ? !t.artist_id[0] : !t.album_id[0])) break;
+        g_full_link = -1;
+        g_focus_bar = g_seek_grab = false;
+        g_drag_seek = -1;
+        g_screen = SCREEN_BROWSE;
+        if (arg == 1) {
+            char name[96];
+            snprintf(name, sizeof name, "%s", t.artist);
+            char *comma = strchr(name, ',');  // the main artist of "A, B"
+            if (comma) *comma = 0;
+            openView(name, JOB_ARTIST, t.artist_id, false);
+        } else {
+            openView(t.album, JOB_ALBUM, t.album_id, false);
+            View *nv = &g_views[g_view_count - 1];
+            snprintf(nv->cover, sizeof nv->cover, "%s", t.cover);
+            snprintf(nv->sub, sizeof nv->sub, "%s", t.artist);
+            if (arg == 0) snprintf(nv->want, sizeof nv->want, "%s", t.id);
+        }
+        g_focus_list = true;
+        g_head_sel = -1;
+        LOG("ui: %s from the full-screen player", arg == 0 ? "track's album" : arg == 1 ? "artist" : "album");
+        break;
+    }
     case ACT_CLOSE:
         g_focus_bar = g_seek_grab = false;
         g_drag_seek = -1;
@@ -5547,6 +6531,14 @@ static void doAction(int act, int arg)
         g_vis_ui_until = armGetSystemTick() > g_vis_ui_until ? armGetSystemTick() + armNsToTicks(6000000000ull) : 0;
         break;
     case ACT_VIS_STYLE:
+        if (arg == VIS_SHUFFLE) {  // Shuffle toggles; a style picks it and stops shuffling
+            if (g_vshuf_on) g_vshuf_on = false, LOG("ui: visualiser shuffle off");
+            else vshufStart();
+            g_vis_ui_until = armGetSystemTick() + armNsToTicks(6000000000ull);
+            saveSettings();
+            break;
+        }
+        if (g_vshuf_on) g_vshuf_on = false, LOG("ui: visualiser shuffle off");
         g_vis_style = arg;
         g_vis_ui_until = armGetSystemTick() + armNsToTicks(6000000000ull);
         g_vis_fresh = true;
@@ -5579,7 +6571,7 @@ static void doAction(int act, int arg)
         eqSlotStep(arg);
         break;
     case ACT_EQ_TOGGLE:
-        if (g_screen == SCREEN_BROWSE) g_focus_list = true, g_set_sel = 0, g_set_col = 1;
+        if (g_screen == SCREEN_BROWSE) g_focus_list = true, g_set_sel = 0, g_set_col = g_eqm_cur;
         g_eq_on = !g_eq_on;
         eqApply();
         saveSettings();
@@ -5629,12 +6621,69 @@ static const Hit *seekHit(void)
     return NULL;
 }
 
+// Move mode by touch, as in the web remote: the row follows the finger, the others slide out of
+// its way, and letting go drops it where the gap is.
+static void moveTouch(bool touching, int y)
+{
+    static bool down;
+    static int sy;
+    static float s0, edge_t;  // the list's scroll when the finger went down; time spent at an edge
+    View *mv = g_move == MOVE_PL ? moveView() : NULL;
+    if (g_move == MOVE_PL && !mv) return (void)(g_move = MOVE_NONE);
+    float *scroll = g_move == MOVE_QUEUE ? &g_q_scroll_target : &mv->scroll_target;
+    if (touching && !down) {
+        down = true, sy = y;
+        s0 = *scroll, edge_t = 0;
+        g_mv_touch = true;
+        g_mv_to = g_move_i;
+        g_mv_lift = (float)g_move_i;
+        return;
+    }
+    if (touching) {
+        // Held near the top or bottom: the list scrolls, faster the deeper in and the longer held.
+        int top = g_move == MOVE_QUEUE ? Q_TOP : LIST_TOP, bot = g_move == MOVE_QUEUE ? Q_BOTTOM : LIST_BOTTOM, zone = 90;
+        float depth = y > bot - zone ? (float)(y - (bot - zone)) / zone : y < top + zone ? -(float)(top + zone - y) / zone : 0;
+        if (depth > 1) depth = 1;
+        if (depth < -1) depth = -1;
+        int n = g_move == MOVE_QUEUE ? playerQueueItems(g_move_sec, 0, NULL, 0) : mv->list.count;
+        int rh = g_move == MOVE_QUEUE ? Q_ROW : viewRowH(mv), cols = g_move == MOVE_QUEUE ? 1 : LIST_COLS;
+        // Not past the ends of its own list (the queue's section): the row would be left behind
+        // off screen while the view went on.
+        float here = (float)g_move_i + ((float)(y - sy) + (*scroll - s0)) / (float)rh * (float)cols;
+        if ((depth > 0 && here >= n - 1) || (depth < 0 && here <= 0)) depth = 0;
+        if (depth != 0) {
+            edge_t += 1.f / 60.f;
+            float accel = 1.f + (edge_t > 2.f ? 2.f : edge_t) * 1.5f;  // up to 4x after 2 s
+            *scroll += depth * (3.f + 15.f * fabsf(depth)) * accel;
+            if (*scroll < 0) *scroll = 0;
+            if (g_move == MOVE_QUEUE) g_q_scroll = g_q_scroll_target;  // (drawQueue keeps it in range)
+            else clampScroll(mv), mv->scroll = mv->scroll_target;
+        } else edge_t = 0;
+        float p = (float)g_move_i + ((float)(y - sy) + (*scroll - s0)) / (float)rh * (float)cols;
+        if (p < 0) p = 0;
+        if (p > n - 1) p = (float)(n - 1);
+        g_mv_lift = p;
+        g_mv_to = (int)lroundf(p);
+        return;
+    }
+    if (down) {
+        down = false;
+        g_mv_touch = false;
+        int to = g_mv_to;
+        while (g_move_i < to && moveStepRaw(1)) {}
+        while (g_move_i > to && moveStepRaw(-1)) {}
+        memset(g_mv_off, 0, sizeof g_mv_off);  // the others are already in their new places
+        moveEnd(true);  // let go: dropped there
+    }
+}
+
 static void handleTouch(void)
 {
     HidTouchScreenState ts = {0};
     bool touching = hidGetTouchScreenStates(&ts, 1) && ts.count > 0;
     int x = 0, y = 0;
-    if (touching) {
+    if (!touching && harnessTouch(&x, &y)) touching = true;  // (the test harness)
+    else if (touching) {
         x = (int)ts.touches[0].x;
         y = (int)ts.touches[0].y;
         // Switch 2's screen may report 1920x1080 coordinates.
@@ -5644,6 +6693,11 @@ static void handleTouch(void)
             x = x * 2 / 3;
             y = y * 2 / 3;
         }
+    }
+    if (g_move && !g_pop) {
+        g_touch.down = false;
+        moveTouch(touching, y);
+        return;
     }
     View *v = (g_screen == SCREEN_BROWSE && g_view_count) ? &g_views[g_view_count - 1] : NULL;
     Touch *t = &g_touch;
@@ -5678,7 +6732,7 @@ static void handleTouch(void)
                     g_focus_list = true;
                     g_focus_bar = false;
                     g_head_sel = -1;
-                    g_bio_sel = g_art_like = false;
+                    g_bio_sel = g_art_like = g_art_radio = false;
                 }
                 g_press.at = 0;
             } else if (t->act == ACT_Q_ITEM) {
@@ -5694,7 +6748,7 @@ static void handleTouch(void)
                 g_focus_list = true;
                 g_focus_bar = false;
                 g_head_sel = -1;
-                g_bio_sel = g_art_like = false;
+                g_bio_sel = g_art_like = g_art_radio = false;
             }
             if (t->act == ACT_ITEM) popForItem(v, t->arg);
             else popForQueue(t->arg);
@@ -5830,6 +6884,27 @@ static void barInput(u64 down)
         }
         return;
     }
+    if (g_screen != SCREEN_PLAYER && g_screen != SCREEN_LYRICS) g_full_link = -1;
+    if (g_full_link >= 0) {  // on the title, artist or album: Left/Right between them, Down back
+        PlayerStatus ps;
+        playerStatus(&ps);
+        // Two lines: the title above, artist · album below. Up/Down step a line (the timeline is
+        // under the second), Left/Right go between artist and album.
+        bool can[3] = {ps.track.album_id[0] != 0, ps.track.artist_id[0] != 0, ps.track.album_id[0] != 0};
+        if ((down & HidNpadButton_AnyLeft) && g_full_link == 2 && can[1]) g_full_link = 1;
+        if ((down & HidNpadButton_AnyRight) && g_full_link == 1 && can[2]) g_full_link = 2;
+        if ((down & HidNpadButton_AnyUp) && g_full_link > 0 && can[0]) g_full_link = 0;
+        if (down & HidNpadButton_AnyDown) {
+            if (g_full_link == 0 && (can[1] || can[2])) g_full_link = can[1] ? 1 : 2;
+            else g_full_link = -1, g_bar_sel = BAR_SEEK;
+        } else if (down & HidNpadButton_A) doAction(ACT_FULL_LINK, g_full_link);
+        else if (down & HidNpadButton_B) {
+            g_full_link = -1;
+            barFocus(false);
+            doAction(ACT_CLOSE, 0);
+        }
+        return;
+    }
     int n = barCount(), before = g_bar_sel;
     PlayerStatus now;
     playerStatus(&now);
@@ -5860,6 +6935,13 @@ static void barInput(u64 down)
             doAction(acts[sel], 0);
             if (sel == BAR_VIS || (sel == BAR_QUEUE && g_screen == SCREEN_QUEUE)) barFocus(false);
         }
+    }
+    if ((g_screen == SCREEN_PLAYER || g_screen == SCREEN_LYRICS) && (down & HidNpadButton_AnyUp) &&
+        before == BAR_SEEK && g_bar_sel == BAR_SEEK) {  // Up from the timeline: onto the names
+        PlayerStatus ps;
+        playerStatus(&ps);
+        g_full_link = ps.track.artist_id[0] ? 1 : ps.track.album_id[0] ? 2 : -1;  // the line above first
+        if (g_full_link >= 0) return;
     }
     if (g_screen == SCREEN_PLAYER) {
         // Three rows: the position bar, Prev / Play / Next, then Shuffle .. Visualiser.
@@ -6016,6 +7098,113 @@ static void ssDraw(void)
     g_vis_name_at = keep_name;
     g_vis_ui_until = keep_ui;
     g_ss_fresh = false;
+}
+
+// ---------------------------------------------------------------- phone remote
+
+// Runs what the phone remote asked for (remote.c), on the main loop, and tells it what's shown.
+static void remoteRun(u64 now)
+{
+    static const char *const SCREENS[] = {"login", "browse", "player", "vis", "eq", "queue", "lyrics"};
+    RemoteUi ui = {.screen = g_screen >= 0 && g_screen < 7 ? SCREENS[g_screen] : "",
+                   .vis_style = g_vshuf_on ? VIS_SHUFFLE : g_vis_style,
+                   .vis_lyrics = g_vis_lyrics,
+                   .vis_shuf_min = g_vshuf_min,
+                   .autoqueue = g_autoqueue};
+    if (g_ss_active) ui.screen = "screensaver";
+    remoteSetUi(&ui);
+    RemoteCmd c;
+    for (int n = 0; n < 8 && remoteTake(&c); n++) {
+        g_ss_last_input = now;  // the phone counts as someone using it (the loop's now: a later tick would wrap)
+        if (g_ss_active) {
+            g_ss_active = false;
+            LOG("ui: screensaver off (phone)");
+        }
+        bool full = g_screen == SCREEN_PLAYER || g_screen == SCREEN_VIS || g_screen == SCREEN_LYRICS;
+        g_defer_run = true;  // no waiting for a press flash: nothing was pressed here
+        switch (c.op) {
+        case RC_TOGGLE: playerToggle(); break;
+        case RC_NEXT: playerNext(); break;
+        case RC_PREV: playerPrev(); break;
+        case RC_SEEK: playerSeek(c.t); break;
+        case RC_SHUFFLE:
+            if (c.a < 0 || (c.a != 0) != g_shuffle) doAction(ACT_SHUFFLE, 0);
+            break;
+        case RC_REPEAT:
+            if (c.a < 0 || c.a > 2) doAction(ACT_REPEAT, 0);
+            else g_repeat = c.a, playerSetRepeat(g_repeat), saveSettings();
+            break;
+        case RC_LIKE: doAction(ACT_LIKE, 0); break;
+        case RC_LIKE_ITEM:
+            likeToggle(&c.item);
+            toast(tidalIsFav(c.item.kind, c.item.id) ? "Added to your collection" : "Removed from your collection");
+            break;
+        case RC_VIEW:
+            if (g_screen == SCREEN_LOGIN) break;
+            if (c.a == RV_PLAYER && g_screen != SCREEN_PLAYER) doAction(ACT_OPEN_PLAYER, 0);
+            else if (c.a == RV_LYRICS && g_screen != SCREEN_LYRICS) doAction(ACT_LYRICS, 0);
+            else if (c.a == RV_VIS && g_screen != SCREEN_VIS) doAction(ACT_VIS, 0), g_vis_quiet = true;
+            else if (c.a == RV_CLOSE && full) {
+                g_vis_via_player = g_lyr_via_player = false;  // straight back to browsing
+                doAction(ACT_CLOSE, 0);
+            }
+            break;
+        case RC_VIS_STYLE:
+            if (g_screen == SCREEN_LOGIN || c.a < 0 || c.a > VIS_SHUFFLE) break;
+            if (g_screen != SCREEN_VIS) doAction(ACT_VIS, 0);
+            g_vis_quiet = true;
+            g_vis_name_at = 0;
+            if (c.a == VIS_SHUFFLE && g_vshuf_on) break;  // the phone's Shuffle chip only turns it on
+            doAction(ACT_VIS_STYLE, c.a);
+            g_vis_ui_until = g_vis_name_at = 0;  // picked on the phone: nothing over it on the TV (Luke)
+            break;
+        case RC_VIS_SHUF_MIN:
+            for (int i = 0; i < VSHUF_MIN_COUNT; i++)
+                if (VSHUF_MINUTES[i] == c.a) {
+                    g_vshuf_min = c.a;
+                    g_vshuf_t = 0;
+                    saveSettings();
+                    char msg[48];
+                    if (c.a) snprintf(msg, sizeof msg, "Visualiser cycle: every %d min", c.a);
+                    else snprintf(msg, sizeof msg, "Visualiser cycle: every song");
+                    toast(msg);
+                }
+            break;
+        case RC_VIS_LYRICS:
+            g_vis_lyrics = c.a < 0 ? !g_vis_lyrics : c.a != 0;
+            saveSettings();
+            toast(g_vis_lyrics ? "Lyrics on visualisers: On" : "Lyrics on visualisers: Off");
+            break;
+        case RC_Q_JUMP: playerQueueJump(c.a, c.b); break;
+        case RC_Q_REMOVE: playerQueueRemove(c.a, c.b); break;
+        case RC_Q_MOVE: playerQueueMove(c.a, c.b, c.c < 0 ? -1 : 1); break;
+        case RC_Q_NEXT: playerQueueNext(c.a, c.b, c.item.id); break;
+        case RC_Q_CLEAR:
+            playerQueueClear();
+            toast("Queue cleared");
+            break;
+        case RC_PLAY_LIST:
+            if (c.a >= 0 && (c.a != 0) != g_shuffle) {
+                g_shuffle = c.a != 0;
+                playerSetShuffle(g_shuffle);
+                saveSettings();
+            }
+            playerPlayList(c.items, c.count, c.b);
+            playerSetContextName(c.s);
+            break;
+        case RC_ADD: {
+            int added = playerQueueAdd(c.items, c.count, c.a != 0);
+            char msg[256];
+            if (c.count == 1) snprintf(msg, sizeof msg, "%s: %s", c.a ? "Playing next" : "Added to queue", c.items[0].title);
+            else snprintf(msg, sizeof msg, "%s: %d tracks", c.a ? "Playing next" : "Added to queue", added);
+            toast(msg);
+            break;
+        }
+        }
+        g_defer_run = false;
+        LOG("remote: did %d", (int)c.op);
+        free(c.items);
+    }
 }
 
 // ---------------------------------------------------------------- main
@@ -6353,6 +7542,9 @@ int main(int argc, char **argv)
     nifmInitialize(NifmServiceType_User);
     harnessInit(VERSION_STRING);
     netInit();
+    // The background player (plugin/) lets go of audio and the phone port while we run,
+    // and is kept at this app's version.
+    g_bg_on = bgInstalled();
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
     padInitializeDefault(&pad);
@@ -6370,6 +7562,17 @@ int main(int argc, char **argv)
 
     bool gfx_ok = gfxInit();
     lyricsInit();
+    // The background player, when installed, plays for us: the app is its screen, and the music
+    // never stops as the app opens or closes (Luke, 17 Dec). An older one hands over instead.
+    bool handed = false, linked = false;
+    if (bgInstalled()) {
+        if (bgSync(VERSION_STRING) > 0) {  // a new core: it reloads, then answers the link
+            for (int i = 0; i < 16 && !(linked = linkConnect()); i++) svcSleepThread(250000000ULL);  // (a black screen meanwhile: keep it short)
+        } else {
+            linked = linkConnect();
+        }
+        if (!linked) handed = bgHandOver();  // as late as possible: the music stops here until the app plays it
+    }
     bool audio_ok = playerInit();
     playerProbeAudio();
     bool signed_in = tidalInit();
@@ -6377,6 +7580,11 @@ int main(int argc, char **argv)
     LOG("init: gfx %d audio %d signed_in %d lossless %d ip %s", gfx_ok, audio_ok, signed_in, tidalIsLossless(),
         harnessAddress());
     useBestQuality();
+    for (int i = 0; i < VIS_STYLES; i++) g_vis_pick_names[i] = VIS_STYLE_NAMES[i];
+    g_vis_pick_names[VIS_SHUFFLE] = "Cycle";  // not "Shuffle": that is playback shuffle (Luke)
+    remoteSetVisNames(g_vis_pick_names, VIS_STYLES + 1);
+    remoteSetRoute(appRoute);
+    remoteInit();
     updLoadPrefs();
     remove(APP_DIR "/history.json");  // a 0.3 test build kept one; TIDAL's history is used instead
     loadSettings();
@@ -6412,6 +7620,7 @@ int main(int argc, char **argv)
         char rp[96];
         resumePath(rp, sizeof rp, tidalUserId());
         playerRestore(rp);
+        if (remove(APP_DIR "/app-resume") == 0 && handed && !linked) playerToggle();  // a stale flag (crash) is just removed  // the background player was playing: carry on
     } else {
         submit(JOB_LOGIN_START, NULL, -1);
         login_waiting = true;
@@ -6419,10 +7628,44 @@ int main(int argc, char **argv)
 
     u64 prev = 0, repeat_at = 0;
     while (appletMainLoop() && !harnessQuitRequested()) {
+        // Once, a few seconds in: kaiHEN is there but not our background player: offer it.
+        static bool bg_offer_done;
+        if (!bg_offer_done && g_screen == SCREEN_BROWSE && !g_pop && !g_settings_page && armTicksToNs(armGetSystemTick()) > 0) {
+            static u64 seen;
+            if (!seen) seen = armGetSystemTick();
+            if (armTicksToNs(armGetSystemTick() - seen) > 3000000000ULL) {
+                bg_offer_done = true;
+                struct stat st;
+                if (!g_bg_on && stat("sdmc:/kaihen", &st) == 0 && stat(BG_ASKED_FILE, &st) != 0) {
+                    FILE *f = fopen(BG_ASKED_FILE, "w");  // asked: never again, whatever the answer
+                    if (f) fclose(f);
+                    Item it = {0};
+                    snprintf(it.title, sizeof it.title, "Install the background plugin?");
+                    popOpen(POP_CONFIRM, &it);
+                    g_confirm_bg = true;
+                    g_pop_sel = 0;
+                    LOG("ui: offered the background player");
+                }
+            }
+        }
         themeFrame();
+        {  // The playing track's cover: the Album art theme's colour; and the next track's cover, loaded early.
+            PlayerStatus tps;
+            playerStatus(&tps);
+            Art ta;
+            if (themeGet() == THEME_ALBUM && tps.track.cover[0] && artLarge(tps.track.cover, &ta)) themeSetArt(ta.vivid);
+            static char peeked[64];
+            static u64 peek_frame;
+            if (tps.track.id[0] && (strcmp(peeked, tps.track.id) != 0 || g_frame - peek_frame > 120)) {
+                snprintf(peeked, sizeof peeked, "%s", tps.track.id);
+                peek_frame = g_frame;
+                Item nx;
+                if (playerPeekNext(&nx) && nx.cover[0]) artLargeNext(nx.cover), artPrefetch(nx.cover, 75);
+            }
+        }
         gfxSetPanelNoise(0, C_PANEL, 72);  // 6 levels +20% (Luke)  // panels get a subtle grain, chosen rows and pills too
         gfxSetPanelNoise(1, C_ACCENT_DARK, 72);
-        gfxSetPanelNoise(2, C_SEL, 72);
+        gfxSetPanelNoise(2, C_SEL, 0);  // no grain on buttons or the sidebar's cursor (Luke, 17 Dec)
         g_frame++;
         padUpdate(&pad);
         artFrame();
@@ -6447,6 +7690,7 @@ int main(int argc, char **argv)
         }
         prev = held;
 
+        remoteRun(now);
         // Screensaver: starts after g_ss_min minutes with no buttons, stick or touch; the input
         // that wakes it is swallowed (buttons until let go, a touch until lifted).
         bool skip_touch = false;
@@ -6488,8 +7732,9 @@ int main(int argc, char **argv)
             static int last_screen;
             if (g_screen == SCREEN_VIS && last_screen != SCREEN_VIS) {
                 g_vis_fresh = true;
-                g_vis_name_at = armGetSystemTick();  // say which one it is, and that it can change
+                if (!g_vis_quiet) g_vis_name_at = armGetSystemTick();  // say which one it is, and that it can change
             }
+            g_vis_quiet = false;
             last_screen = g_screen;
             if (g_screen != SCREEN_VIS) gfxSetLowRes(false);
             if (g_screen != SCREEN_PLAYER && g_screen != SCREEN_LYRICS) gfxSnapshotDrop();
@@ -6557,6 +7802,9 @@ int main(int argc, char **argv)
                 for (int i = 0; sel_id[0] && i < v->list.count; i++)
                     if (strcmp(v->list.items[i].id, sel_id) == 0) v->sel = i;
                 if (v->sel >= v->list.count) v->sel = 0;
+                for (int i = 0; v->want[0] && i < v->list.count; i++)
+                    if (v->list.items[i].kind == ITEM_TRACK && strcmp(v->list.items[i].id, v->want) == 0) v->sel = i;
+                v->want[0] = 0;
                 LOG("ui: %s: %d items%s%s", v->title, v->list.count, v->list.error[0] ? " - " : "", v->list.error);
                 if (v->autoplay && v->list.count) {
                     v->autoplay = false;
@@ -6564,14 +7812,22 @@ int main(int argc, char **argv)
                     playerSetContextName(v->title);
                 } else if (v->autoplay) {
                     v->autoplay = false;
-                    toast("No radio for this track");
+                    toast(strncmp(v->arg, "a:", 2) ? "No radio for this track" : "No radio for this artist");
                 }
             }
         }
         TidalLogin login = g_login;
         mutexUnlock(&g_job_lock);
 
-        if (g_screen == SCREEN_LOGIN && signed_in && login_result == 1) {
+        if (g_rx_switch) {  // the phone page picked a remembered account
+            g_acct_n = tidalAccounts(g_accts, 6);
+            g_settings_page = false;
+            g_pop = POP_NONE;
+            switchAccount(g_rx_switch, true);
+            g_rx_switch = 0;
+        }
+        if ((g_screen == SCREEN_LOGIN && signed_in && login_result == 1) || (g_acct_switched && tidalSignedIn())) {
+            g_acct_switched = false;
             login_result = 0;
             g_login_from_settings = false;
             if (g_settings_user != tidalUserId()) {
@@ -6609,6 +7865,13 @@ int main(int argc, char **argv)
             g_do_msg[0] = 0;
         }
         mutexUnlock(&g_do_lock);
+
+        if (!g_kbd && (down & HidNpadButton_ZR) && !(bindAll() & HidNpadButton_ZR) && undoShowing()) {
+            undoRun();
+            down &= ~(u64)HidNpadButton_ZR;
+            fresh &= ~(u64)HidNpadButton_ZR;
+        }
+        if (g_undo && !undoShowing()) g_undo = UNDO_NONE;
 
         g_hit_count = 0;
         if (g_kbd) {
@@ -6650,6 +7913,15 @@ int main(int argc, char **argv)
             if (fresh & HidNpadButton_A) doAction(ACT_POP_PICK, g_pop_sel);
             else if (down & HidNpadButton_B) g_pop = POP_NONE;
             down = fresh = 0;  // the screen underneath gets no buttons
+            g_hold_at = 0;
+        }
+        moveFollow();
+        if (g_move) {  // a picked-up track takes the buttons
+            if (down & HidNpadButton_AnyUp) moveStep(-1);
+            if (down & HidNpadButton_AnyDown) moveStep(1);
+            if (fresh & HidNpadButton_A) moveEnd(true);
+            else if (down & HidNpadButton_B) moveEnd(false);
+            down = fresh = 0;
             g_hold_at = 0;
         }
         if (g_pick) {
@@ -6707,6 +7979,23 @@ int main(int argc, char **argv)
                 barInput(down);
                 down = 0;  // the screen underneath gets nothing
             }
+        }
+        if (g_rx_acct) {  // from the phone page
+            int a = g_rx_acct;
+            LOG("remote: account %s from the phone", a == 1 ? "sign-in" : a == 2 ? "cancel" : "sign-out");
+            if (a == 1) {
+                g_settings_page = false;
+                g_pop = POP_NONE;
+                g_login_from_settings = false;
+                startLogin(false);
+            } else if (a == 2) {
+                if (g_screen == SCREEN_LOGIN && tidalSignedIn()) g_screen = SCREEN_BROWSE;
+            } else {
+                g_settings_page = false;
+                g_pop = POP_NONE;
+                startLogin(true);
+            }
+            g_rx_acct = 0;
         }
         if (g_screen == SCREEN_LOGIN) {
             if (!login_waiting && login_result == 0 && login.device_code[0] && now >= next_poll) {
@@ -6879,16 +8168,30 @@ int main(int argc, char **argv)
                 if ((down & HidNpadButton_AnyLeft) && (fresh & HidNpadButton_AnyLeft)) g_focus_list = false;
                 if (down & HidNpadButton_A) doAction(ACT_CTL_ROW, g_ctl_sel);
                 if (down & HidNpadButton_B) doAction(ACT_CTL_BACK, 0);
+            } else if (g_settings_page && g_set_tabs) {
+                // On the category tabs: Left/Right only move the cursor; A opens the tab it is on
+                // (A on the open one, or Down, goes into its rows), as on Home.
+                if ((down & HidNpadButton_AnyRight) && g_set_tab_sel < SET_TABS - 1) g_set_tab_sel++;
+                if (down & HidNpadButton_AnyLeft) {
+                    if (g_set_tab_sel > 0) g_set_tab_sel--;
+                    else if (fresh & HidNpadButton_AnyLeft) g_focus_list = false;
+                }
+                if (down & HidNpadButton_A) {
+                    if (g_set_tab_sel != settingTab(g_set_sel)) doAction(ACT_SET_TAB, g_set_tab_sel);
+                    else g_set_tabs = false;
+                }
+                if (down & HidNpadButton_AnyDown) g_set_tabs = false, g_set_tab_sel = settingTab(g_set_sel);
+                if (down & HidNpadButton_B) g_focus_list = false;
             } else if (g_settings_page) {
-                if ((down & HidNpadButton_AnyUp) && g_set_sel > 0) {
-                    g_set_sel--;
-                    if (settingRowOff(g_set_sel)) g_set_sel--;
+                if (down & HidNpadButton_AnyUp) {
+                    int up = settingStep(g_set_sel, -1);
+                    if (up >= 0) g_set_sel = up;
+                    else if (fresh & HidNpadButton_AnyUp) g_set_tabs = true, g_set_tab_sel = settingTab(g_set_sel);
                 }
                 if (down & HidNpadButton_AnyDown) {
-                    if (g_set_sel < SETTING_ROWS - 1) {
-                        g_set_sel++;
-                        if (settingRowOff(g_set_sel)) g_set_sel++;
-                    } else if (fresh & HidNpadButton_AnyDown) barFocus(true);
+                    int dn = settingStep(g_set_sel, 1);
+                    if (dn >= 0) g_set_sel = dn;
+                    else if (fresh & HidNpadButton_AnyDown) barFocus(true);
                 }
                 static int last_row = -1;
                 if (g_set_sel != last_row && g_set_sel == 2) g_set_col = themeGet();  // onto the chosen theme
@@ -6901,12 +8204,16 @@ int main(int argc, char **argv)
                     else if (fresh & HidNpadButton_AnyLeft) g_focus_list = false;  // on to the sidebar
                 }
                 if (down & HidNpadButton_A) {
-                    if (g_set_sel == 0) doAction(g_set_col == 2 ? ACT_EQ_OPEN : ACT_EQ_MODE, g_set_col);
+                    if (g_set_sel == 0) doAction(g_set_col == EQ_SLOTS ? ACT_EQ_OPEN : ACT_EQ_MODE, g_set_col);
                     else if (g_set_sel == 2) doAction(ACT_THEME, g_set_col);
                     else if (g_set_sel == 3) doAction(ACT_CTL_OPEN, 0);
                     else if (g_set_sel == SET_ROW_CREDITS) doAction(ACT_CTL_OPEN, 1);
                     else if (g_set_sel == SET_ROW_AUTOQUEUE) doAction(ACT_AUTOQUEUE, 0);
                     else if (g_set_sel == SET_ROW_VISLYR) doAction(ACT_VISLYR, 0);
+                    else if (g_set_sel == SET_ROW_VSHUF) doAction(ACT_VSHUF, g_set_col);
+                    else if (g_set_sel == SET_ROW_REMOTE) doAction(ACT_REMOTE, 0);
+                    else if (g_set_sel == SET_ROW_BG) doAction(ACT_BGPLUGIN, 0);
+                    else if (g_set_sel == SET_ROW_BGPLAY) doAction(ACT_BGPLAY, 0);
                     else if (g_set_sel == SET_ROW_GAPLESS) doAction(ACT_GAPLESS, 0);
                     else if (g_set_sel == SET_ROW_XFADE) doAction(ACT_XFADE, g_set_col);
                     else if (g_set_sel == SET_ROW_SS) doAction(ACT_SS, g_set_col);
@@ -6927,10 +8234,11 @@ int main(int argc, char **argv)
                 bool play = viewHasPlayButtons(v), sort = sortCount(v->job) > 1;
                 // Left to right: an album's Play (0), Shuffle Play (1), Credits (3), heart (4), then sort (2)
                 // in the header; a playlist's heart comes before its Play.
-                int ord[6], no = 0, at = 0;
+                int ord[7], no = 0, at = 0;
                 bool like = pageLikeable(v);
                 if (like && v->job != JOB_ALBUM) ord[no++] = 4;
                 if (play) ord[no++] = 0, ord[no++] = 1;
+                if (play && albumArtistItem(v)) ord[no++] = 6;
                 if (viewHasInfo(v)) ord[no++] = 3;
                 if (like && v->job == JOB_ALBUM) ord[no++] = 4;
                 if (v->job == JOB_SEARCH) ord[no++] = 5;
@@ -6943,7 +8251,9 @@ int main(int argc, char **argv)
                 if ((down & HidNpadButton_AnyRight) && at + 1 < no) g_head_sel = ord[at + 1];
                 if (down & HidNpadButton_AnyDown) g_head_sel = -1;
                 if (down & HidNpadButton_A) {
-                    if (g_head_sel == 5) {
+                    if (g_head_sel == 6) {
+                        doAction(ACT_ALB_ARTIST, 0);
+                    } else if (g_head_sel == 5) {
                         doAction(ACT_FILTER_MENU, 0);
                     } else if (g_head_sel == 4) {
                         doAction(ACT_PAGE_LIKE, 0);
@@ -6990,11 +8300,21 @@ int main(int argc, char **argv)
                 }
                 if (fresh & HidNpadButton_AnyLeft) g_focus_list = false;
                 if (down & HidNpadButton_B) g_alb_credits = false;
+            } else if (v && v->job == JOB_ARTIST && g_art_radio) {
+                g_head_sel = -1;
+                if (down & HidNpadButton_A) doAction(ACT_ART_RADIO, 0);
+                else if (down & HidNpadButton_AnyDown) g_art_radio = false, g_bio_sel = true;
+                else if (fresh & HidNpadButton_AnyRight) g_art_radio = false, g_art_like = true;
+                else if (fresh & HidNpadButton_AnyLeft) g_focus_list = false;
+                else if (down & HidNpadButton_B) {
+                    g_art_radio = false;
+                    if (g_view_count > 1) itemListFree(&g_views[--g_view_count].list);
+                }
             } else if (v && v->job == JOB_ARTIST && g_art_like) {
                 g_head_sel = -1;
                 if (down & HidNpadButton_A) doAction(ACT_PAGE_LIKE, 1);
                 if (down & HidNpadButton_AnyDown) g_art_like = false, g_bio_sel = true;
-                if (fresh & HidNpadButton_AnyLeft) g_focus_list = false;
+                if (fresh & HidNpadButton_AnyLeft) g_art_like = false, g_art_radio = true;
                 if (down & HidNpadButton_B) {
                     g_art_like = false;
                     if (g_view_count > 1) itemListFree(&g_views[--g_view_count].list);
@@ -7139,9 +8459,11 @@ int main(int argc, char **argv)
                 float a = fminf(1.f, fminf(armTicksToNs(tn - g_toast_at) / 1e9f / FADE_IN_S,
                                            armTicksToNs(g_toast_until - tn) / 1e9f / 0.25f));
                 int w = gfxTextWidth(22, FONT_REGULAR, g_toast) + 48;
+                gfxPatchSave((SCREEN_W - w) / 2, 540, w, 50);
                 if (a < 1.f) gfxLayerBegin((SCREEN_W - w) / 2, 540, w, 50);
                 gfxRoundRect((SCREEN_W - w) / 2, 540, w, 50, 12, RGB(50, 54, 66));
                 gfxTextC((SCREEN_W - w) / 2, 540, w, 50, 22, FONT_REGULAR, C_TEXT, g_toast);
+                if (undoShowing()) hit((SCREEN_W - w) / 2, 530, w, 70, ACT_UNDO, 0);
                 if (a < 1.f) gfxLayerEnd((int)(a * 255));
             }
         }
@@ -7157,10 +8479,20 @@ int main(int argc, char **argv)
     }
 
     LOG("exiting");
+    remoteExit();
     if (tidalSignedIn() && g_settings_user == tidalUserId()) {
         char rp[96];
         resumePath(rp, sizeof rp, g_settings_user);
         playerSave(rp);
+        PlayerStatus ps;  // the background player carries on playing if we were
+        playerStatus(&ps);
+        bool playing = ps.state == PLAYER_PLAYING || ps.state == PLAYER_LOADING;
+        if (linkOn()) {
+            if (playing && !g_bg_play) playerToggle();  // "Carry on playing when closed" is off
+        } else if (g_bg_on && g_bg_play && playing) {
+            FILE *f = fopen(APP_DIR "/plugin-resume", "w");
+            if (f) fclose(f);
+        }
     }
     playerExit();
     lyricsExit();

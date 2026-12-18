@@ -352,6 +352,8 @@ void gfxPageBlend(int old)
     mixRun();
 }
 
+static void patchSaveReal(int X, int Y, int W, int H);
+static bool g_patch_on;  // patches (below) are being kept
 void gfxLayerBegin(int x, int y, int w, int h)
 {
     g_lx0 = P(x), g_ly0 = P(y), g_lx1 = P(x + w), g_ly1 = P(y + h);
@@ -360,6 +362,7 @@ void gfxLayerBegin(int x, int y, int w, int h)
     if (g_lx1 > g_w) g_lx1 = g_w;
     if (g_ly1 > g_h) g_ly1 = g_h;
     if (g_lx1 <= g_lx0 || g_ly1 <= g_ly0) return;
+    patchSaveReal(g_lx0, g_ly0, g_lx1 - g_lx0, g_ly1 - g_ly0);
     size_t need = (size_t)(g_lx1 - g_lx0) * (g_ly1 - g_ly0) * 4;
     if (need > g_layer_cap) {
         free(g_layer);
@@ -612,6 +615,7 @@ void gfxBeginFrame(void) {}
 
 void gfxEndFrame(void)
 {
+    g_patch_on = false;  // patches cover one frame's overlays
     u64 t0 = armGetSystemTick(), t1 = t0;
     if (g_fb_ok && g_direct) {
         if (g_fast) presentFast();
@@ -810,6 +814,28 @@ void gfxRectAlpha(int x, int y, int w, int h, uint32_t color, int alpha)
 {
     if (w <= 0 || h <= 0) return;
     fillReal(P(x), P(y), P(x + w), P(y + h), color, alpha);
+}
+
+// A fade of one colour from opacity a0 (0..255) at the top to a1 at the bottom, worked out on
+// every real pixel row (not on logical rows, which come out 1 or 2 pixels tall when scaled) and
+// with a 4x4 ordered dither between neighbouring levels, so a soft fade shows no bands.
+void gfxFadeRect(int x, int y, int w, int h, uint32_t color, float a0, float a1)
+{
+    static const uint8_t bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+    int x0 = P(x), y0 = P(y), x1 = P(x + w), y1 = P(y + h), rows = y1 - y0;
+    if (rows <= 0) return;
+    if (x0 < 0) x0 = 0;
+    if (x1 > g_w) x1 = g_w;
+    for (int yy = y0 < 0 ? 0 : y0; yy < y1 && yy < g_h; yy++) {
+        float a = a0 + (a1 - a0) * ((yy - y0 + 0.5f) / rows);
+        if (a < 0) a = 0;
+        if (a > 255) a = 255;
+        int base = (int)a, frac = (int)((a - base) * 16);
+        if (base <= 0 && frac == 0) continue;
+        uint32_t *row = g_canvas + (size_t)yy * g_w;
+        const uint8_t *d = bayer[yy & 3];
+        for (int xx = x0; xx < x1; xx++) row[xx] = blend(row[xx], color, base + (frac > d[xx & 3]));
+    }
 }
 
 // ---- smooth edges: shapes are worked out on AA_SUB sub-rows of each pixel row, and the
@@ -1092,6 +1118,14 @@ int gfxTextFitF(int x, float y, int px, int font, uint32_t color, const char *s,
 {
     int rpx = PX(px);
     return (int)lroundf(drawFitReal(P(x), (int)lroundf(y * g_s) + ascentReal(font, rpx), rpx, font, color, s, P(max_w)) / g_s);
+}
+
+// gfxTextFit centred like gfxTextV: capitals in the middle of y..y+h (headers line up with buttons)
+int gfxTextFitV(int x, int y, int h, int px, int font, uint32_t color, const char *s, int max_w)
+{
+    int rpx = PX(px);
+    int base = (int)lroundf((y + h / 2.f) * g_s + capReal(font, rpx) / 2.f);
+    return (int)lroundf(drawFitReal(P(x), base, rpx, font, color, s, P(max_w)) / g_s);
 }
 
 int gfxTextV(int x, int y, int h, int px, int font, uint32_t color, const char *s)
@@ -1615,24 +1649,141 @@ bool gfxPolySpriteMake(GfxTextSprite *t, const float *px, const float *py, int n
     return true;
 }
 
+// ---------------------------------------------------------------- patches
+
+typedef struct { int x, y, w, h, cw, ch; size_t off; } Patch;
+#define PATCH_MAX 64
+static Patch g_patch[PATCH_MAX];
+static int g_patch_n;
+static uint32_t *g_patch_buf;
+static size_t g_patch_cap, g_patch_used;
+
+void gfxPatchBegin(void) { g_patch_on = true; }
+void gfxPatchEnd(void) { g_patch_on = false; }
+void gfxPatchDrop(void) { g_patch_n = 0, g_patch_used = 0; }
+
+// Canvas rows y0..y1 of patch p, into it.
+static void patchCopyRows(const Patch *p, int y0, int y1)
+{
+    if (y0 < p->y) y0 = p->y;
+    if (y1 > p->y + p->h) y1 = p->y + p->h;
+    for (int y = y0; y < y1; y++)
+        memcpy(g_patch_buf + p->off + (size_t)(y - p->y) * p->w, g_canvas + (size_t)y * g_w + p->x, (size_t)p->w * 4);
+}
+
+// Room for real pixels X..X+W, Y..Y+H (clipped to the canvas), not yet copied.
+static Patch *patchReserve(int X, int Y, int W, int H)
+{
+    if (!g_patch_on || g_patch_n >= PATCH_MAX) return NULL;
+    if (X < 0) W += X, X = 0;
+    if (Y < 0) H += Y, Y = 0;
+    if (X + W > g_w) W = g_w - X;
+    if (Y + H > g_h) H = g_h - Y;
+    if (W <= 0 || H <= 0) return NULL;
+    size_t need = g_patch_used + (size_t)W * H;
+    if (need > g_patch_cap) {
+        size_t cap = need + need / 2;
+        uint32_t *nb = realloc(g_patch_buf, cap * 4);
+        if (!nb) return NULL;
+        g_patch_buf = nb, g_patch_cap = cap;
+    }
+    Patch *p = &g_patch[g_patch_n++];
+    *p = (Patch){X, Y, W, H, g_w, g_h, g_patch_used};
+    g_patch_used = need;
+    return p;
+}
+
+static void patchSaveReal(int X, int Y, int W, int H)
+{
+    Patch *p = patchReserve(X, Y, W, H);
+    if (p) patchCopyRows(p, p->y, p->y + p->h);
+}
+
+void gfxPatchSave(int x, int y, int w, int h) { patchSaveReal(P(x), P(y), PX(w) + 2, PX(h) + 2); }
+
+// Each helper puts back its own band of canvas rows, newest patch first (overlaps come out right).
+static void patchRestorePart(int part, int parts)
+{
+    int y0 = g_h * part / parts, y1 = g_h * (part + 1) / parts;
+    for (int i = g_patch_n - 1; i >= 0; i--) {
+        const Patch *p = &g_patch[i];
+        if (p->cw != g_w || p->ch != g_h) continue;  // the canvas changed size
+        int a = y0 > p->y ? y0 : p->y, b = y1 < p->y + p->h ? y1 : p->y + p->h;
+        for (int y = a; y < b; y++)
+            memcpy(g_canvas + (size_t)y * g_w + p->x, g_patch_buf + p->off + (size_t)(y - p->y) * p->w, (size_t)p->w * 4);
+    }
+}
+
+void gfxPatchRestore(void)
+{
+    if (g_patch_n) runParts(patchRestorePart);
+    gfxPatchDrop();
+}
+
+// ---------------------------------------------------------------- text sprite drawing
+
+// A sprite's rows j0..j1; big sprites are shared between the helper threads (lyrics at 4K
+// were costing about 10 ms a frame on one core).
+static struct {
+    const GfxTextSprite *t;
+    int X, Y, alpha, sa;
+    uint32_t color;
+    const Patch *patch;  // where to keep what the sprite covers, or NULL
+} g_spr;
+
+static void sprRows(int j0, int j1)
+{
+    const GfxTextSprite *t = g_spr.t;
+    int X = g_spr.X, Y = g_spr.Y, alpha = g_spr.alpha, sa = g_spr.sa;
+    uint32_t color = g_spr.color;
+    if (g_spr.patch) patchCopyRows(g_spr.patch, Y + j0, Y + j1);
+    int i0 = X < 0 ? -X : 0, i1 = X + t->w > g_w ? g_w - X : t->w;
+    for (int j = j0; j < j1; j++) {
+        int yy = Y + j;
+        if (yy < 0 || yy >= g_h) continue;
+        uint32_t *row = g_canvas + (size_t)yy * g_w + X;
+        const uint8_t *ca = t->a + (size_t)j * t->w, *cs = t->sh + (size_t)j * t->w;
+        int i = i0;
+        // Eight pixels at a time: darken by the shadow, then mix in the text colour.
+        uint16x8_t va = vdupq_n_u16((uint16_t)alpha), vs = vdupq_n_u16((uint16_t)sa);
+        uint8x8_t cb = vdup_n_u8(color & 255), cg = vdup_n_u8((color >> 8) & 255), cr = vdup_n_u8((color >> 16) & 255);
+        uint8x8_t full = vdup_n_u8(255);
+        for (; i + 8 <= i1; i += 8) {
+            uint8x8_t c8 = vld1_u8(ca + i), s8 = vld1_u8(cs + i);
+            if (!vmaxv_u8(vorr_u8(c8, s8))) continue;
+            uint8x8_t sk = vshrn_n_u16(vmulq_u16(vmovl_u8(s8), vs), 8);  // shadow strength
+            uint8x8_t ck = vshrn_n_u16(vmulq_u16(vmovl_u8(c8), va), 8);  // text coverage
+            uint8x8_t keep = vsub_u8(full, sk), back = vsub_u8(full, ck);
+            uint8x8x4_t px = vld4_u8((const uint8_t *)(row + i));
+            for (int ch = 0; ch < 3; ch++) {
+                uint8x8_t d = vrshrn_n_u16(vmull_u8(px.val[ch], keep), 8);
+                uint8x8_t col = ch == 0 ? cb : ch == 1 ? cg : cr;
+                px.val[ch] = vrshrn_n_u16(vmlal_u8(vmull_u8(col, ck), d, back), 8);
+            }
+            px.val[3] = full;
+            vst4_u8((uint8_t *)(row + i), px);
+        }
+        for (; i < i1; i++) {
+            int c = ca[i], s = cs[i];
+            if (!(c | s)) continue;
+            uint32_t d = row[i];
+            if (s) d = blend(d, 0xff000000u, (s * sa + 127) >> 8);
+            if (c) d = blend(d, color, (c * alpha + 127) >> 8);
+            row[i] = d;
+        }
+    }
+}
+
+static void sprPart(int part, int parts) { sprRows(g_spr.t->h * part / parts, g_spr.t->h * (part + 1) / parts); }
+
 void gfxTextSpriteDraw(const GfxTextSprite *t, int x, int y, uint32_t color, int alpha, int shadow)
 {
     if (!t->a || alpha <= 0) return;
     if (alpha > 255) alpha = 255;
-    int X = P(x) - t->pad, Y = P(y) - t->pad, sa = shadow * alpha / 255;
-    for (int j = 0; j < t->h; j++) {
-        int yy = Y + j;
-        if (yy < 0 || yy >= g_h) continue;
-        uint32_t *row = g_canvas + (size_t)yy * g_w;
-        const uint8_t *ca = t->a + (size_t)j * t->w, *cs = t->sh + (size_t)j * t->w;
-        for (int i = 0; i < t->w; i++) {
-            if (!(ca[i] | cs[i])) continue;
-            int xx = X + i;
-            if (xx < 0 || xx >= g_w) continue;
-            uint32_t d = row[xx];
-            if (cs[i]) d = blend(d, 0xff000000u, cs[i] * sa / 255);
-            if (ca[i]) d = blend(d, color, ca[i] * alpha / 255);
-            row[xx] = d;
-        }
-    }
+    int X = P(x) - t->pad, Y = P(y) - t->pad;
+    // (+1: 255 * 256 >> 8 stays 255)
+    g_spr = (typeof(g_spr)){t, X, Y, alpha + (alpha >> 7), shadow * alpha / 255 + (shadow * alpha / 255 >> 7), color,
+                            patchReserve(X, Y, t->w, t->h)};
+    if ((size_t)t->w * t->h >= 40000) runParts(sprPart);
+    else sprRows(0, t->h);
 }

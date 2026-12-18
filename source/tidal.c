@@ -8,6 +8,7 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+#include <dirent.h>
 
 #include "harness.h"
 #include "net.h"
@@ -41,6 +42,8 @@ typedef struct {
     long long user_id;
     char country[8];
     char user_name[96];
+    char display[96];  // the profile name and picture, for the account list (Switch user)
+    char pic[320];
 } Session;
 static Session S;
 
@@ -99,6 +102,8 @@ static void saveSession(void)
     if (o) {
         char path[192];
         snprintf(path, sizeof path, APP_DIR "/session-%lld.json", S.user_id);
+        if (S.display[0]) json_object_set_new(o, "display", json_string(S.display));
+        if (S.pic[0]) json_object_set_new(o, "pic", json_string(S.pic));
         // Keep the active session readable by earlier builds as well.
         json_object_set_new(o, "active_user", json_integer(S.user_id));
         if (json_dump_file(o, path, JSON_COMPACT) || json_dump_file(o, SESSION_FILE, JSON_COMPACT))
@@ -158,6 +163,7 @@ static bool takeToken(json_t *o)
     return true;
 }
 
+static long g_refresh_status;  // the last refresh's HTTP status (400/401: signed out by TIDAL)
 static bool refreshToken(void)
 {
     if (!S.refresh[0]) return false;
@@ -170,6 +176,7 @@ static bool refreshToken(void)
         ok = o && takeToken(o);
         json_decref(o);
     }
+    g_refresh_status = r.status;
     LOG("tidal: token refresh -> %ld%s", r.status, ok ? "" : " (failed)");
     if (!ok) LOG("tidal: %.300s", r.data ? r.data : "");
     netResponseFree(&r);
@@ -233,10 +240,26 @@ static json_t *api(const char *path, char *err, size_t err_size)
 
 static Mutex g_mix_lock;  // guards the mix artwork table (below)
 
+static bool loadSession(void);
 bool tidalInit(void)
 {
     mutexInit(&g_lock);
     mutexInit(&g_mix_lock);
+    return loadSession();
+}
+
+// The app signed in someone else (the background player, linked to it): their session.
+bool tidalReload(void)
+{
+    mutexLock(&g_lock);
+    memset(&S, 0, sizeof S);
+    bool ok = loadSession();
+    mutexUnlock(&g_lock);
+    return ok;
+}
+
+static bool loadSession(void)
+{
     json_t *o = json_load_file(SESSION_FILE, 0, NULL);
     long long active = jint(o, "active_user");
     if (active > 0) {
@@ -261,6 +284,8 @@ bool tidalInit(void)
     S.user_id = jint(o, "user_id");
     snprintf(S.country, sizeof S.country, "%s", jstr(o, "country"));
     snprintf(S.user_name, sizeof S.user_name, "%s", jstr(o, "user_name"));
+    snprintf(S.display, sizeof S.display, "%s", jstr(o, "display"));
+    snprintf(S.pic, sizeof S.pic, "%s", jstr(o, "pic"));
     S.client = jint(o, "pkce") ? CLIENT_PKCE : (int)jint(o, "client");
     json_decref(o);
     if (!active && S.user_id && S.refresh[0]) saveSession();
@@ -388,9 +413,11 @@ static void pictureUrl(const char *v, char *out, int out_size)
 {
     if (!v || !*v || *out) return;
     if (strncmp(v, "http", 4) == 0) snprintf(out, out_size, "%s", v);
-    else if (strlen(v) >= 32) tidalCoverUrl(v, 210, out, out_size);
+    else if (strlen(v) >= 32) tidalCoverUrl(v, 320, out, out_size);  // (210 is refused: 403)
 }
 
+static char g_user_pic[512];  // the last profile picture found (the phone page shows it)
+const char *tidalUserPicture(void) { return S.pic[0] ? S.pic : g_user_pic; }
 bool tidalLoadProfile(char *name, int name_size, char *pic, int pic_size)
 {
     char err[256], path[200];
@@ -429,6 +456,14 @@ bool tidalLoadProfile(char *name, int name_size, char *pic, int pic_size)
         }
     }
     LOG("tidal: profile name '%s', picture %s", name, pic[0] ? pic : "(none)");
+    snprintf(g_user_pic, sizeof g_user_pic, "%s", pic);
+    mutexLock(&g_lock);
+    if (S.user_id == id && name[0] && (strcmp(S.display, name) || strcmp(S.pic, pic))) {
+        snprintf(S.display, sizeof S.display, "%s", name);
+        snprintf(S.pic, sizeof S.pic, "%s", pic);
+        saveSession();  // remembered for the account list
+    }
+    mutexUnlock(&g_lock);
     if (name[0]) {
         mutexLock(&g_lock);
         snprintf(S.user_name, sizeof S.user_name, "%s", name);
@@ -436,6 +471,67 @@ bool tidalLoadProfile(char *name, int name_size, char *pic, int pic_size)
         mutexUnlock(&g_lock);
     }
     return name[0] != 0;
+}
+
+// Accounts signed in here before and never signed out (their session-<id>.json), but the
+// current one; Switch user offers them without signing in again.
+int tidalAccounts(TidalAccount *out, int max)
+{
+    DIR *d = opendir(APP_DIR);
+    if (!d) return 0;
+    int n = 0;
+    long long me = tidalUserId();
+    struct dirent *e;
+    while (n < max && (e = readdir(d))) {
+        long long id = 0;
+        char tail[8] = "";
+        if (sscanf(e->d_name, "session-%lld.%5s", &id, tail) != 2 || strcmp(tail, "json") || id <= 0 || id == me) continue;
+        char path[192];
+        snprintf(path, sizeof path, APP_DIR "/session-%lld.json", id);
+        json_t *o = json_load_file(path, 0, NULL);
+        if (o && jint(o, "user_id") == id && *jstr(o, "refresh")) {
+            TidalAccount *a = &out[n++];
+            memset(a, 0, sizeof *a);
+            a->id = id;
+            const char *nm = *jstr(o, "display") ? jstr(o, "display") : jstr(o, "user_name");
+            snprintf(a->name, sizeof a->name, "%s", *nm ? nm : "TIDAL account");
+            snprintf(a->pic, sizeof a->pic, "%s", jstr(o, "pic"));
+        }
+        json_decref(o);
+    }
+    closedir(d);
+    return n;
+}
+
+// Makes a remembered account the signed-in one (its saved tokens; no sign-in), once its
+// sign-in is checked with TIDAL. 1: switched; -1: TIDAL signed it out (sign in again);
+// 0: couldn't (no network...). Otherwise the current account stays exactly as it was.
+int tidalSwitchTo(long long id)
+{
+    char path[192];
+    snprintf(path, sizeof path, APP_DIR "/session-%lld.json", id);
+    json_t *o = json_load_file(path, 0, NULL);
+    bool ok = o && jint(o, "user_id") == id && *jstr(o, "refresh");
+    json_decref(o);
+    if (!ok) return 0;
+    mutexLock(&g_lock);
+    Session previous = S;
+    int result = 0;
+    memset(&S, 0, sizeof S);
+    json_t *cur = json_load_file(path, 0, NULL);
+    if (cur) json_object_set_new(cur, "active_user", json_integer(id)), json_dump_file(cur, SESSION_FILE, JSON_COMPACT);
+    json_decref(cur);
+    g_refresh_status = 0;
+    ok = loadSession() && S.user_id == id && refreshToken();
+    if (ok) result = 1;
+    else if (g_refresh_status == 400 || g_refresh_status == 401) result = -1;
+    if (!ok) {
+        S = previous;
+        saveSession();  // back as it was
+    }
+    mutexUnlock(&g_lock);
+    LOG("tidal: switch to user %lld: %s", id, result > 0 ? "ok" : result < 0 ? "signed out by TIDAL" : "failed");
+    return result;
 }
 
 void tidalSignOut(void)
@@ -584,7 +680,8 @@ static void readTrack(json_t *e, json_t *t, ItemList *out)
     snprintf(it->cover, sizeof it->cover, "%s", jstr(album, "cover"));
     it->duration = (int)jint(t, "duration");
     it->track_no = (int)jint(t, "trackNumber");
-    it->disc = (int)jint(t, "volumeNumber");
+    it->disc = (short)jint(t, "volumeNumber");
+    it->popularity = (short)jint(t, "popularity");
     json_t *st = json_object_get(t, "streamReady");
     it->available = !json_is_false(st) && !json_is_false(json_object_get(t, "allowStreaming"));
     it->added = dateNum(jstr(e, "created"));
@@ -613,6 +710,7 @@ static void readAlbum(json_t *e, json_t *a, ItemList *out)
     it->released = (int)(dateNum(date) / 1000000);
     it->duration = (int)jint(a, "duration");
     it->added = dateNum(jstr(e, "created"));
+    it->popularity = (short)jint(a, "popularity");
 }
 
 static void readPlaylist(json_t *e, json_t *p, ItemList *out)
@@ -637,6 +735,7 @@ static void readPlaylist(json_t *e, json_t *p, ItemList *out)
     it->added = dateNum(jstr(e, "created"));
     if (!it->added) it->added = dateNum(jstr(p, "created"));
     if (!it->updated) it->updated = it->added;
+    it->popularity = (short)jint(p, "popularity");
 }
 
 static TidalProgress g_progress;
@@ -822,6 +921,7 @@ static void readArtist(json_t *e, json_t *a, ItemList *out)
     // No photo: TIDAL names one of their album covers to show instead.
     if (!it->cover[0]) snprintf(it->cover, sizeof it->cover, "%s", jstr(a, "selectedAlbumCoverFallback"));
     snprintf(it->subtitle, sizeof it->subtitle, "Artist");
+    it->popularity = (short)jint(a, "popularity");
 }
 
 // Reads up to max items of the list at path (one request) into out, appending.
@@ -948,6 +1048,21 @@ bool tidalArtist(const char *artist_id, ItemList *out)
     for (int i = 0; i < out->count; i++)  // the TIDAL app's name for the row
         if (out->items[i].kind == ITEM_HEADER && strcasecmp(out->items[i].title, "Related Artists") == 0)
             snprintf(out->items[i].title, sizeof out->items[i].title, "Fans also like");
+    bool fans = false;
+    for (int i = 0; i < out->count && !fans; i++)
+        fans = out->items[i].kind == ITEM_HEADER && strcasecmp(out->items[i].title, "Fans also like") == 0;
+    if (!fans) {  // the page had no such row: TIDAL's similar artists instead
+        ItemList sim = {0};
+        snprintf(p, sizeof p, "artists/%s/similar?limit=20", artist_id);
+        appendList(p, readArtist, 20, &sim, NULL);
+        LOG("tidal: artist %s: no Fans also like row, %d similar", artist_id, sim.count);
+        if (sim.count) artistHeader(out, "Fans also like", "similar");
+        for (int i = 0; i < sim.count; i++) {
+            Item *it = addItem(out);
+            if (it) *it = sim.items[i], it->order = out->count - 1;
+        }
+        itemListFree(&sim);
+    }
     if (out->count && out->items[0].kind == ITEM_HEADER) snprintf(out->items[0].cover, sizeof out->items[0].cover, "%s", pic);
     out->total = out->count;
     return out->count > 0;
@@ -1040,6 +1155,17 @@ static void creditNames(json_t *credit, char *out, size_t size)
     }
 }
 
+int tidalAlbumYear(const char *album_id)
+{
+    char p[64], err[128];
+    snprintf(p, sizeof p, "albums/%s", album_id);
+    json_t *o = api(p, err, sizeof err);
+    if (!o) return 0;
+    int y = (int)(dateNum(jstr(o, "releaseDate")) / 10000000000LL);
+    json_decref(o);
+    return y > 1000 && y < 3000 ? y : 0;
+}
+
 char *tidalAlbumCredits(const char *album_id, char *err, int err_size)
 {
     char p[160];
@@ -1122,6 +1248,27 @@ bool tidalTrackRadio(const char *track_id, ItemList *out)
     json_decref(t);
     LOG("tidal: track radio %s: v1 radio %s, mix '%s'", track_id, out->error, mix);
     if (!mix[0]) return false;
+    itemListFree(out);
+    memset(out, 0, sizeof *out);
+    return tidalMixTracks(mix, out);
+}
+
+bool tidalArtistRadio(const char *artist_id, ItemList *out)
+{
+    char p[160];
+    snprintf(p, sizeof p, "artists/%s/radio", artist_id);
+    if (listAll(p, NULL, readTrack, 100, 100, out) && out->count) return true;
+    // Newer accounts: the artist's own mix ("ARTIST_MIX") is its radio.
+    char err[256] = "", mix[64];
+    snprintf(p, sizeof p, "artists/%s", artist_id);
+    json_t *a = api(p, err, sizeof err);
+    snprintf(mix, sizeof mix, "%s", jstr(json_object_get(a, "mixes"), "ARTIST_MIX"));
+    json_decref(a);
+    LOG("tidal: artist radio %s: v1 radio %s, mix '%s'", artist_id, out->error, mix);
+    if (!mix[0]) {
+        snprintf(out->error, sizeof out->error, "TIDAL has no radio for this artist.");
+        return false;
+    }
     itemListFree(out);
     memset(out, 0, sizeof *out);
     return tidalMixTracks(mix, out);
@@ -2271,13 +2418,23 @@ static bool playlistEdit(const char *uuid, const char *method, const char *path,
     return false;
 }
 
-bool tidalPlaylistRemove(const char *uuid, int pos, const char *track_id, char *err, int err_size)
+bool tidalPlaylistRemove(const char *uuid, int pos, const char *track_id, int *raw, char *err, int err_size)
 {
     int at = playlistRawIndex(uuid, pos, track_id, err, err_size);
     if (at < 0) return false;
+    if (raw) *raw = at;
     char p[200];
     snprintf(p, sizeof p, "playlists/%s/items/%d", uuid, at);
     return playlistEdit(uuid, "DELETE", p, NULL, err, err_size);
+}
+
+// Puts a track back at raw place `at` (undoing a remove).
+bool tidalPlaylistInsert(const char *uuid, const char *track_id, int at, char *err, int err_size)
+{
+    char p[200], form[128];
+    snprintf(p, sizeof p, "playlists/%s/items", uuid);
+    snprintf(form, sizeof form, "trackIds=%s&onDupes=ADD&onArtifactNotFound=SKIP&toIndex=%d", track_id, at);
+    return playlistEdit(uuid, "POST", p, form, err, err_size);
 }
 
 bool tidalPlaylistMove(const char *uuid, int pos, const char *track_id, int dir, char *err, int err_size)
