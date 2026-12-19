@@ -195,7 +195,7 @@ static void saveQueue(void);
 static bool consoleSleep(void)
 {
     struct stat dev;  // development: with this file on the card the console stays awake
-    if (stat(APP_DIR "/dev-nosleep", &dev) == 0) {
+    if (DEV_BUILD && stat(APP_DIR "/dev-nosleep", &dev) == 0) {
         LOG("core: sleep timer done (dev-nosleep: staying awake)");
         return true;
     }
@@ -415,7 +415,8 @@ static bool initSockets(void)
     return R_SUCCEEDED(rc);
 }
 
-// True while the SW2Tide app is open (its dev server answers on localhost).
+// True while the SW2Tide app is open: it listens on this port of the console itself (a release
+// answers nothing there; a developer build has its dev server on it).
 static bool appOpen(void)
 {
     int s = socket(AF_INET, SOCK_STREAM, 0);

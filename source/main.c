@@ -33,7 +33,7 @@
 #include "stb_image.h"
 
 #ifndef APP_VERSION
-#define APP_VERSION "0.91"
+#define APP_VERSION "0.92"
 #endif
 #define VERSION_STRING APP_VERSION " (" __DATE__ " " __TIME__ ")"
 
@@ -1074,7 +1074,7 @@ static void sleepTimerTick(u64 now)
     seen = count;
     saveSettings();
     struct stat dev;  // development: with this file on the card the console stays awake (the fade can be tested)
-    if (stat(APP_DIR "/dev-nosleep", &dev) == 0) {
+    if (DEV_BUILD && stat(APP_DIR "/dev-nosleep", &dev) == 0) {
         LOG("ui: sleep timer: done (dev-nosleep: staying awake)");
         return;
     }
@@ -7243,7 +7243,7 @@ static void doAction(int act, int arg)
         g_set_col = arg;
         g_sleep_min = SLEEP_MINUTES[arg];
         int secs = g_sleep_min * 60;
-        FILE *dev = fopen(APP_DIR "/dev-sleep-secs", "r");  // development: a short timer, in seconds
+        FILE *dev = DEV_BUILD ? fopen(APP_DIR "/dev-sleep-secs", "r") : NULL;  // development: a short timer, in seconds
         if (dev) {
             if (g_sleep_min && fscanf(dev, "%d", &secs) != 1) secs = g_sleep_min * 60;
             fclose(dev);

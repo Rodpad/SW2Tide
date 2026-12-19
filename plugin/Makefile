@@ -18,6 +18,9 @@ ARCH     := $(SWITCH2_CPU) -mtp=soft -fPIE
 CFLAGS   := -g -Wall -O2 -ffunction-sections -fdata-sections $(ARCH) -D__SWITCH__ -DSW2_PLUGIN \
             -DAPP_VERSION=\"$(APP_VERSION)\" -DBUILD_ID=\"$(BUILD_ID)\" \
             -I$(ROOT)/source -I$(ROOT)/third_party -I$(LIBNX)/include -I$(PORTLIBS_SWITCH2)/include -I$(PORTLIBS)/include
+ifeq ($(DEV),1)
+CFLAGS   += -DSW2_DEV
+endif
 CXXFLAGS := $(CFLAGS) -std=gnu++17
 LDFLAGS  := -specs=$(LIBNX)/switch.specs -g $(ARCH) -Wl,--gc-sections
 LIBDIRS  := -L$(PORTLIBS_SWITCH2)/lib -L$(PORTLIBS)/lib -L$(LIBNX)/lib

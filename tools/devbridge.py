@@ -164,7 +164,7 @@ def do_build(out):
             os.remove(os.path.join(ROOT, TEST_BUILD, o))
         except OSError:
             pass
-    r = subprocess.run(["make", "-j8", f"BUILD={TEST_BUILD}", f"TARGET={TEST_TARGET}"], cwd=ROOT, env=env, capture_output=True, text=True, timeout=900)
+    r = subprocess.run(["make", "-j8", "DEV=1", f"BUILD={TEST_BUILD}", f"TARGET={TEST_TARGET}"], cwd=ROOT, env=env, capture_output=True, text=True, timeout=900)
     text = (r.stdout + r.stderr).splitlines()
     errors = [l for l in text if "error" in l.lower() or "warning" in l.lower()]
     out.append(f"build exit {r.returncode} in {time.time() - t:.0f}s")

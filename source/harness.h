@@ -1,6 +1,11 @@
 // Dev harness: lets a computer on the LAN drive the app without anyone touching
 // the console. It runs a tiny HTTP server (port 28300) and a UDP beacon (28301).
 //
+// DEVELOPER BUILDS ONLY (`make DEV=1`, which defines SW2_DEV). A release build has none of
+// it: no server the network can reach, no beacon, no routes, and the dev-* files on the SD
+// card are ignored. All a release keeps is the log file and a listener on 127.0.0.1:28300
+// that answers nothing: the background player connects to it to see that the app is open.
+//
 //   GET  /ping              -> "sw2tide <version> <build>"
 //   GET  /log?from=N        -> log text from byte N (header X-Log-End: total)
 //   GET  /shot              -> the last frame drawn, as a 24-bit BMP
@@ -20,6 +25,11 @@
 #define HARNESS_HTTP_PORT 28300
 #define HARNESS_BEACON_PORT 28301
 #define APP_DIR "sdmc:/switch/sw2tide"
+#ifdef SW2_DEV
+#define DEV_BUILD 1
+#else
+#define DEV_BUILD 0  // release: the dev-* test files on the card and remote-dev.html do nothing
+#endif
 
 void harnessInit(const char *version);
 void harnessExit(void);

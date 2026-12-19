@@ -100,7 +100,9 @@ Needs devkitPro with ounce-devkit (libounce) and the usual portlibs
 
 ## Developer test harness
 
-The app runs a small dev server (port 28300) and announces itself on UDP 28301.
+Releases do not contain this. It is only in developer builds, made with `make DEV=1`.
+
+A developer build runs a small dev server (port 28300) and announces itself on UDP 28301.
 `tools/devbridge.py`, run on a computer on the same network, watches `devq/*.cmd`,
 builds, hot-loads new builds into the running app (no Netloader), presses
 buttons, types search text, takes screenshots and collects the log into

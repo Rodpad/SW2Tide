@@ -1709,7 +1709,7 @@ static void handleCmd(int fd, const char *query)
     if (!strcmp(op, "sleep")) {
         if (c.a < 0 || c.a > 720) return replyOk(fd, "Use up to 12 hours");
         int secs = c.a * 60;
-        FILE *dev = fopen(APP_DIR "/dev-sleep-secs", "r");  // development: a short timer, in seconds
+        FILE *dev = DEV_BUILD ? fopen(APP_DIR "/dev-sleep-secs", "r") : NULL;  // development: a short timer, in seconds
         if (dev) {
             if (c.a && fscanf(dev, "%d", &secs) != 1) secs = c.a * 60;
             fclose(dev);
@@ -1807,7 +1807,7 @@ static void serve(const Job *j)
     if (!strcmp(path, "/") || !strcmp(path, "/index.html")) {
         // development: a page pushed to the SD card wins, read fresh each time, so page
         // changes show without restarting the app or the plugin (delete it for releases)
-        FILE *df = fopen("sdmc:/switch/sw2tide/remote-dev.html", "rb");
+        FILE *df = DEV_BUILD ? fopen("sdmc:/switch/sw2tide/remote-dev.html", "rb") : NULL;
         if (df) {
             char *dp = NULL;
             long dn = 0;

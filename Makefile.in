@@ -1,6 +1,7 @@
 #---------------------------------------------------------------------------------
 # SW2Tide for hbmenu (Switch 2 homebrew, kaiHEN): devkitPro + ounce-devkit.
 #   export DEVKITPRO=/opt/devkitpro && make
+# make DEV=1 adds the developer test harness (never in a release).
 # make SW1=1 builds against plain libnx instead (compile checks only).
 #---------------------------------------------------------------------------------
 .SUFFIXES:
@@ -18,7 +19,7 @@ endif
 
 APP_TITLE	:=	SW2Tide
 APP_AUTHOR	:=	Rodpad
-APP_VERSION	:=	0.91
+APP_VERSION	:=	0.92
 
 TARGET		:=	sw2tide
 BUILD		:=	build
@@ -31,6 +32,11 @@ ICON		:=	icon.jpg
 ARCH	:=	$(CPUFLAGS) -mtp=soft -fPIE
 CFLAGS	:=	-g -Wall -O2 -ffunction-sections $(ARCH) $(DEFINES)
 CFLAGS	+=	$(INCLUDE) -D__SWITCH__ -DAPP_VERSION=\"$(APP_VERSION)\"
+# make DEV=1: a developer build, with the test harness (source/harness.h). Releases are built
+# without it. Use a BUILD folder of its own for each kind: objects are not rebuilt on a change.
+ifeq ($(DEV),1)
+CFLAGS	+=	-DSW2_DEV
+endif
 CXXFLAGS	:= $(CFLAGS) -std=gnu++17
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)

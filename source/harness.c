@@ -215,7 +215,7 @@ bool harnessTakeText(char *out, size_t size)
 
 void harnessFrame(const uint32_t *rgba, int width, int height, int stride_px)
 {
-    if (!g_shot_wanted) return;
+    if (!DEV_BUILD || !g_shot_wanted) return;
     uint8_t *px = malloc((size_t)width * height * 3);
     if (px) {
         for (int y = 0; y < height; y++) {
@@ -617,10 +617,11 @@ static void serverMain(void *arg)
                 struct sockaddr_in a = {0};
                 a.sin_family = AF_INET;
                 a.sin_port = htons(HARNESS_HTTP_PORT);
-                a.sin_addr.s_addr = INADDR_ANY;
+                // A release is reachable from this console only, and only to be seen (below).
+                a.sin_addr.s_addr = DEV_BUILD ? INADDR_ANY : htonl(INADDR_LOOPBACK);
                 if (bind(s, (struct sockaddr *)&a, sizeof a) == 0 && listen(s, 4) == 0) {
                     g_listen = s;
-                    LOG("harness: listening on port %d", HARNESS_HTTP_PORT);
+                    if (DEV_BUILD) LOG("harness: listening on port %d", HARNESS_HTTP_PORT);
                 } else {
                     close(s);
                 }
@@ -630,7 +631,7 @@ static void serverMain(void *arg)
                 continue;
             }
         }
-        if (g_beacon < 0) {
+        if (DEV_BUILD && g_beacon < 0) {
             int b = socket(AF_INET, SOCK_DGRAM, 0);
             if (b >= 0) {
                 int one = 1;
@@ -660,7 +661,9 @@ static void serverMain(void *arg)
         if (pr > 0 && (p.revents & POLLIN)) {
             int c = accept(g_listen, NULL, NULL);
             if (c >= 0) {
-                handleClient(c);
+                // Release: the background player asking "is the app open?". The connection
+                // is its answer; nothing is read and nothing is run.
+                if (DEV_BUILD) handleClient(c);
                 shutdown(c, SHUT_RDWR);
                 close(c);
             }
