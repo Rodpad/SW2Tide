@@ -18,7 +18,7 @@ endif
 
 APP_TITLE	:=	SW2Tide
 APP_AUTHOR	:=	Rodpad
-APP_VERSION	:=	0.90
+APP_VERSION	:=	0.91
 
 TARGET		:=	sw2tide
 BUILD		:=	build

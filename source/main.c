@@ -33,7 +33,7 @@
 #include "stb_image.h"
 
 #ifndef APP_VERSION
-#define APP_VERSION "0.90"
+#define APP_VERSION "0.91"
 #endif
 #define VERSION_STRING APP_VERSION " (" __DATE__ " " __TIME__ ")"
 

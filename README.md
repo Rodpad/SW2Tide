@@ -15,39 +15,63 @@ Widevine. Sign in with a QR code and stream lossless FLAC with your Tidal accoun
 
 **Account**
 - QR-code sign-in: scan with your phone, approve, done
-- Log out and Switch user; settings and your queue are kept per TIDAL account
+- Log out and Switch user; each TIDAL account keeps its own sign-in, settings and queue
 
 **Browse**
-- Home with For you (Recently played, New releases, mixes and recommendations) and Explore (Genres and Moods)
+- Home with For you (Recently played, New from artists you like, New releases, mixes and recommendations) and Explore (Genres and Moods)
 - Your library: My Mixes & Radio, My Playlists, My Artists, My Albums, My Tracks, with sorting
 - Search for artists, albums, tracks and playlists, with a filter by type
-- Artist pages with top tracks and the artist's bio; album credits
-- Play all and shuffle on albums and playlists
+- Find: filter any long list by a word, then play or shuffle just the matches
+- Artist pages with top tracks, artist radio and the artist's bio; album credits
+- Play all and shuffle on albums, playlists and mixes
 
 **Tracks, playlists and the queue**
 - Options on any track or tile: Play next, Add to queue, Track radio, Go to artist or album, Like / Unlike, Add to playlist
 - Like albums, playlists and artists, and the playing track from the now playing bar
 - Playlist editing: create, rename and delete playlists; move tracks up or down, or remove them
-- Queue screen: now playing, your queue and what plays next; play, reorder or remove items, or clear the queue
+- Queue screen: now playing, your queue and what plays next, with the time left; play, reorder or remove items, or clear the queue
+- Undo for removing from the queue, clearing it, unliking and removing from a playlist
 - The queue resumes where you left off next time you open the app
 
 **Playback and sound**
 - Lossless FLAC streaming
-- Gapless playback and crossfade (gapless albums stay gapless)
+- Gapless playback and crossfade (gapless albums stay gapless); the next track is prepared ahead, so skipping is quick
 - Volume normalisation using TIDAL's ReplayGain (track or album)
-- Autoqueue: keeps playing related tracks for infinite play
-- Shuffle, repeat and a sleep timer
-- 15-band equaliser with presets and your own saved ones, set separately for handheld and docked; pre-gain adjusts itself so boosts never clip
+- Autoqueue: when a list runs out, radio based on its last track keeps the music going
+- Shuffle that keeps songs by the same artist apart, and repeat
+- Sleep timer: fades out, pauses and puts the console to sleep
+- 15-band equaliser with presets and your own saved ones, set separately for handheld, docked and headphones; pre-gain adjusts itself so boosts never clip
+- Carries on by itself after a short loss of Wi-Fi, such as when docking
+
+**Background player**
+- Keeps the music playing after you close the app, including while you play a game (needs kaiHEN plugin support; switch it on in Settings > Background player)
+- The app installs and updates it for you, and picks the music up again when you open it
+
+**Phone remote**
+- Control SW2Tide from a phone, tablet or computer on the same Wi-Fi: scan the QR code in Settings > Controls > Phone remote, or open the address shown there. Nothing to install
+- Browse Home, your library and search, play anything, and manage the queue
+- Full player with seek, shuffle, repeat and like; volume, equaliser and sleep timer
+- Add to playlist and edit your own playlists
+- Switch the console's screen between the player, lyrics, a visualiser and browsing, and pick the visualiser style
+- Works with the app closed too, through the background player
+
+**Party mode**
+- Guests scan a QR code and add songs from their own phones, without getting your library, your account or the controls
+- Each guest sees their own songs, where they are in the queue and roughly when they will play, and can take them back
+- Optional limits on how many songs a guest can add and how many they can boost to play next
+- Admins sign in with a password you set, and can block a guest or explicit songs
+- The console shows who queued each song
 
 **Lyrics and visualisers**
 - Synced lyrics screen; tap a line to jump to it
-- Visualisers: Bars, Orbit, Plasma, Warp, Wave, Aurora, Ripples, Terrain, Fireflies, Jellies and Comets, with optional synced lyrics over them and a "Now playing" card when the track changes
+- Visualisers: Bars, Orbit, Plasma, Warp, Wave, Aurora, Ripples, Terrain, Fireflies, Jellies, Comets and Gommage, with optional synced lyrics over them and a "Now playing" card when the track changes
+- Visualiser cycle: change style every song or every few minutes, from the styles you tick
 - Screensaver: a visualiser after a period of inactivity
 
 **Look and controls**
-- 17 colour themes
+- 18 colour themes, including one that follows the album art
 - Touch support, including flick scrolling
-- Up to 4K output when docked; cover art cached on the SD card
+- Up to 4K output at 60 fps when docked; cover art cached on the SD card
 - Controller shortcuts, remappable in Settings
 
 **Updates**
