@@ -682,6 +682,7 @@ static void readTrack(json_t *e, json_t *t, ItemList *out)
     it->track_no = (int)jint(t, "trackNumber");
     it->disc = (short)jint(t, "volumeNumber");
     it->popularity = (short)jint(t, "popularity");
+    it->explicit_lyrics = json_is_true(json_object_get(t, "explicit"));
     json_t *st = json_object_get(t, "streamReady");
     it->available = !json_is_false(st) && !json_is_false(json_object_get(t, "allowStreaming"));
     it->added = dateNum(jstr(e, "created"));
@@ -1610,6 +1611,23 @@ static void addHeader(ItemList *out, const char *title, const char *id)
     snprintf(h->id, sizeof h->id, "%s", id);
 }
 
+// Puts rows (a header and its items) into out as its second row.
+static void insertSecondRow(ItemList *out, const ItemList *rows)
+{
+    if (rows->count < 2 || rows->items[0].kind != ITEM_HEADER) return;
+    int at = out->count ? 1 : 0;  // after the first row
+    while (at < out->count && out->items[at].kind != ITEM_HEADER) at++;
+    Item *n = realloc(out->items, sizeof(Item) * (size_t)(out->count + rows->count));
+    if (!n) return;
+    out->items = n;
+    memmove(n + at + rows->count, n + at, sizeof(Item) * (size_t)(out->count - at));
+    memcpy(n + at, rows->items, sizeof(Item) * (size_t)rows->count);
+    out->count += rows->count;
+    for (int i = 0; i < out->count; i++) n[i].order = i;
+}
+
+static void nrKick(void);
+
 // "For you": the home feed's rows, each as an ITEM_HEADER followed by its items.
 static bool homeForYou(ItemList *out)
 {
@@ -1640,18 +1658,16 @@ static bool homeForYou(ItemList *out)
     pageRowsWanted("pages/home?deviceType=PHONE&locale=en_GB", "New Albums", &nr);
     if (nr.count > 1 && nr.items[0].kind == ITEM_HEADER) {
         snprintf(nr.items[0].title, sizeof nr.items[0].title, "New Releases");
-        int at = out->count ? 1 : 0;  // after the first row
-        while (at < out->count && out->items[at].kind != ITEM_HEADER) at++;
-        Item *n = realloc(out->items, sizeof(Item) * (size_t)(out->count + nr.count));
-        if (n) {
-            out->items = n;
-            memmove(n + at + nr.count, n + at, sizeof(Item) * (size_t)(out->count - at));
-            memcpy(n + at, nr.items, sizeof(Item) * (size_t)nr.count);
-            out->count += nr.count;
-            for (int i = 0; i < out->count; i++) n[i].order = i;
-        }
+        insertSecondRow(out, &nr);
     }
     itemListFree(&nr);
+    // New from artists you like (ours, below): above TIDAL's own New Releases once it is known.
+    if (out->count) {
+        ItemList mine = {0};
+        nrKick();
+        if (tidalNewForYouRow(&mine)) insertSecondRow(out, &mine);
+        itemListFree(&mine);
+    }
     return out->count > 0;
 }
 
@@ -1852,6 +1868,210 @@ bool tidalHome(int tab, ItemList *out)
     LOG("tidal: home tab %d: %d rows, %d items %s", tab, rows, out->count - rows, out->error);
     if (ok) out->error[0] = 0;
     return ok;
+}
+
+// ---- New from artists you like (Luke, 18 Dec): releases of the last NR_DAYS days by artists
+// the user has liked, or whose tracks or albums they have liked. TIDAL has no such list, so
+// each artist's releases are asked for: in the background, at most every NR_LIFE seconds, and
+// kept in a file so that the row is there at once the next time.
+#define NR_LIFE (12 * 3600)
+#define NR_DAYS 90
+#define NR_ARTISTS 50
+#define NR_MAX 30
+#define NR_ROW_ID "nr-mine"
+static Mutex g_nr_lock;
+static ItemList g_nr;          // the albums, newest first
+static long long g_nr_user;    // whose they are
+static long long g_nr_at;      // when they were fetched (unix time)
+static Thread g_nr_thread;
+static bool g_nr_started;      // the thread exists (running or finished)
+static volatile bool g_nr_running, g_nr_stop;
+static volatile u32 g_nr_version;
+
+static void nrPath(char *out, size_t size, long long user) { snprintf(out, size, APP_DIR "/newrel-%lld.json", user); }
+
+static void nrSave(const ItemList *l, long long user, long long at)
+{
+    json_t *o = json_object(), *a = json_array();
+    for (int i = 0; i < l->count; i++) {
+        const Item *it = &l->items[i];
+        json_array_append_new(a, json_pack("{s:s, s:s, s:s, s:s, s:s, s:i}", "id", it->id, "title", it->title, "artist", it->artist,
+                                           "artist_id", it->artist_id, "cover", it->cover, "released", it->released));
+    }
+    json_object_set_new(o, "at", json_integer(at));
+    json_object_set_new(o, "albums", a);
+    char path[128];
+    nrPath(path, sizeof path, user);
+    if (json_dump_file(o, path, JSON_COMPACT)) LOG("tidal: couldn't save the new releases");
+    json_decref(o);
+}
+
+// The saved list of this user, whatever its age; false if there is none.
+static bool nrLoad(long long user, ItemList *l, long long *at)
+{
+    char path[128];
+    nrPath(path, sizeof path, user);
+    json_t *o = json_load_file(path, 0, NULL), *a = json_object_get(o, "albums");
+    memset(l, 0, sizeof *l);
+    if (!o) return false;
+    *at = json_integer_value(json_object_get(o, "at"));
+    for (size_t i = 0; i < json_array_size(a) && i < NR_MAX; i++) {
+        json_t *e = json_array_get(a, i);
+        Item *it = addItem(l);
+        if (!it) break;
+        it->kind = ITEM_ALBUM;
+        snprintf(it->id, sizeof it->id, "%s", jstr(e, "id"));
+        snprintf(it->title, sizeof it->title, "%s", jstr(e, "title"));
+        snprintf(it->album, sizeof it->album, "%s", it->title);
+        snprintf(it->album_id, sizeof it->album_id, "%s", it->id);
+        snprintf(it->artist, sizeof it->artist, "%s", jstr(e, "artist"));
+        snprintf(it->artist_id, sizeof it->artist_id, "%s", jstr(e, "artist_id"));
+        snprintf(it->cover, sizeof it->cover, "%s", jstr(e, "cover"));
+        it->released = (int)jint(e, "released");
+        snprintf(it->subtitle, sizeof it->subtitle, "%s", it->artist);
+    }
+    json_decref(o);
+    return true;
+}
+
+typedef struct { char id[24]; int score; } NrArtist;
+static int nrByScore(const void *a, const void *b) { return ((const NrArtist *)b)->score - ((const NrArtist *)a)->score; }
+static int nrByDate(const void *a, const void *b) { return ((const Item *)b)->released - ((const Item *)a)->released; }
+static void nrCount(NrArtist *c, int *n, int max, const char *id, int score)
+{
+    if (!id[0]) return;
+    for (int i = 0; i < *n; i++)
+        if (!strcmp(c[i].id, id)) {
+            c[i].score += score;
+            return;
+        }
+    if (*n >= max) return;
+    snprintf(c[*n].id, sizeof c[*n].id, "%s", id);
+    c[(*n)++].score = score;
+}
+
+static void nrMain(void *arg)
+{
+    (void)arg;
+    t_quiet = true;
+    long long user = S.user_id;
+    u64 t0 = armGetSystemTick();
+    ItemList arts = {0}, tr = {0}, al = {0}, found = {0};
+    tidalFavoriteArtists(&arts);
+    if (!g_nr_stop) tidalFavoriteAlbums(&al);
+    if (!g_nr_stop) tidalFavoriteTracks(&tr);
+    // Who to ask about: liked artists first, then the artists most of the liked albums and tracks are by.
+    int max = arts.count + al.count + tr.count + 1, n = 0;
+    NrArtist *c = calloc((size_t)max, sizeof *c);
+    for (int i = 0; c && i < arts.count; i++) nrCount(c, &n, max, arts.items[i].id, 100000 - i);
+    for (int i = 0; c && i < al.count; i++) nrCount(c, &n, max, al.items[i].artist_id, 3);
+    for (int i = 0; c && i < tr.count; i++) nrCount(c, &n, max, tr.items[i].artist_id, 1);
+    if (c) qsort(c, (size_t)n, sizeof *c, nrByScore);
+    int liked = arts.count, asked = 0;
+    itemListFree(&arts);
+    itemListFree(&al);
+    itemListFree(&tr);
+    time_t then = time(NULL) - (time_t)NR_DAYS * 86400, today = time(NULL);
+    struct tm tm;
+    gmtime_r(&then, &tm);
+    int from = (tm.tm_year + 1900) * 10000 + (tm.tm_mon + 1) * 100 + tm.tm_mday;
+    gmtime_r(&today, &tm);
+    int until = (tm.tm_year + 1900) * 10000 + (tm.tm_mon + 1) * 100 + tm.tm_mday;
+    for (int i = 0; c && i < n && i < NR_ARTISTS && !g_nr_stop && S.user_id == user; i++, asked++) {
+        for (int pass = 0; pass < 2 && !g_nr_stop; pass++) {
+            ItemList rel = {0};
+            char p[160];
+            snprintf(p, sizeof p, "artists/%s/albums?%slimit=15", c[i].id, pass ? "filter=EPSANDSINGLES&" : "");
+            appendList(p, readAlbum, 15, &rel, NULL);
+            if (i == 0 && rel.count) LOG("tidal: new releases: first answer runs %d to %d", rel.items[0].released, rel.items[rel.count - 1].released);
+            for (int k = 0; k < rel.count; k++) {
+                const Item *r = &rel.items[k];
+                if (r->released < from || r->released > until) continue;  // old, or not out yet
+                bool dup = false;  // each version (explicit, clean...) is listed: one of them
+                for (int q = 0; q < found.count && !dup; q++)
+                    dup = !strcmp(found.items[q].id, r->id) ||
+                          (!strcasecmp(found.items[q].title, r->title) && !strcasecmp(found.items[q].artist, r->artist));
+                Item *it = dup ? NULL : addItem(&found);
+                if (!it) continue;
+                *it = *r;
+                snprintf(it->subtitle, sizeof it->subtitle, "%s", it->artist);
+            }
+            itemListFree(&rel);
+        }
+    }
+    free(c);
+    bool whole = !g_nr_stop && S.user_id == user;
+    if (whole) {
+        if (found.count) qsort(found.items, (size_t)found.count, sizeof(Item), nrByDate);
+        if (found.count > NR_MAX) found.count = NR_MAX;
+        for (int i = 0; i < found.count; i++) found.items[i].order = i;
+        long long at = time(NULL);
+        nrSave(&found, user, at);
+        mutexLock(&g_nr_lock);
+        itemListFree(&g_nr);
+        g_nr = found;
+        g_nr_user = user;
+        g_nr_at = at;
+        g_nr_version++;
+        mutexUnlock(&g_nr_lock);
+        LOG("tidal: new from artists you like: %d releases from %d artists (%d liked), %.1f s", found.count, asked, liked,
+            armTicksToNs(armGetSystemTick() - t0) / 1e9);
+    } else {
+        itemListFree(&found);
+    }
+    g_nr_running = false;
+}
+
+// Looks at what there is for this user, and fetches again in the background when it is old.
+static void nrKick(void)
+{
+    long long user = S.user_id, now = time(NULL);
+    if (!user || !tidalSignedIn()) return;
+    mutexLock(&g_nr_lock);
+    if (g_nr_user != user) {  // another account (or the first look): its saved list
+        ItemList l;
+        long long at = 0;
+        bool had = nrLoad(user, &l, &at);
+        itemListFree(&g_nr);
+        g_nr = l;
+        g_nr_user = user;
+        g_nr_at = had ? at : 0;
+        g_nr_version++;
+    }
+    bool due = now - g_nr_at > NR_LIFE || g_nr_at > now;
+    if (due && !g_nr_running) {
+        if (g_nr_started) threadWaitForExit(&g_nr_thread), threadClose(&g_nr_thread), g_nr_started = false;
+        g_nr_stop = false;
+        g_nr_running = true;
+        if (R_SUCCEEDED(threadCreate(&g_nr_thread, nrMain, NULL, NULL, 0x40000, 0x2C, -2))) {
+            if (R_SUCCEEDED(threadStart(&g_nr_thread))) g_nr_started = true;
+            else threadClose(&g_nr_thread), g_nr_running = false;
+        } else g_nr_running = false;
+    }
+    mutexUnlock(&g_nr_lock);
+}
+
+bool tidalNewForYouRow(ItemList *out)
+{
+    memset(out, 0, sizeof *out);
+    mutexLock(&g_nr_lock);
+    if (g_nr.count && g_nr_user == S.user_id) {
+        addHeader(out, "New from artists you like", NR_ROW_ID);
+        for (int i = 0; i < g_nr.count; i++) {
+            Item *it = addItem(out);
+            if (it) *it = g_nr.items[i], it->order = out->count - 1;
+        }
+    }
+    mutexUnlock(&g_nr_lock);
+    return out->count > 1;
+}
+
+unsigned tidalNewForYouVersion(void) { return g_nr_version; }
+
+void tidalNewForYouStop(void)
+{
+    g_nr_stop = true;
+    if (g_nr_started) threadWaitForExit(&g_nr_thread), threadClose(&g_nr_thread), g_nr_started = false;
 }
 
 // TIDAL keeps play history, but its API only shows it as the "Recently played"

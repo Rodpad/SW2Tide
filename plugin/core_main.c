@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <malloc.h>
+#include <math.h>
 #include <unistd.h>
 
 #include "../source/eq.h"
@@ -103,6 +104,9 @@ static void useBestQuality(void) { playerSetQuality(tidalIsLossless() ? "LOSSLES
 // headphones (jack, USB, Bluetooth). With the app closed we follow the output ourselves.
 static struct { bool on, have; float db[EQ_BANDS]; } g_eqs[3];
 static int g_eq_slot = -1;
+// The user's saved equalisers (the app's eq_saved), offered to the phone after the built-in ones.
+static struct { char name[40]; float db[EQ_BANDS]; } g_eq_saved[REMOTE_EQ_MAX - EQ_PRESET_COUNT];
+static int g_eq_saved_n;
 static bool g_remote_ok = true;  // Settings > Phone remote (off: no phone page from us either)
 static void loadEqSlots(json_t *o)
 {
@@ -112,6 +116,16 @@ static void loadEqSlots(json_t *o)
         g_eqs[m].have = json_is_object(e);
         g_eqs[m].on = json_is_true(json_object_get(e, "on"));
         for (int i = 0; i < EQ_BANDS; i++) g_eqs[m].db[i] = (float)json_number_value(json_array_get(db, i));
+    }
+    json_t *saved = json_object_get(o, "eq_saved");
+    g_eq_saved_n = 0;
+    for (size_t p = 0; p < json_array_size(saved) && g_eq_saved_n < REMOTE_EQ_MAX - EQ_PRESET_COUNT; p++) {
+        json_t *e = json_array_get(saved, p);
+        const char *nm = json_string_value(json_object_get(e, "name"));
+        snprintf(g_eq_saved[g_eq_saved_n].name, sizeof g_eq_saved[0].name, "%s", nm ? nm : "My EQ");
+        for (int i = 0; i < EQ_BANDS; i++)
+            g_eq_saved[g_eq_saved_n].db[i] = (float)json_number_value(json_array_get(json_object_get(e, "db"), (size_t)i));
+        g_eq_saved_n++;
     }
     g_eq_slot = -1;  // applied at the next check
 }
@@ -137,6 +151,78 @@ static void eqFollowOutput(void)
     eqSet(g_eqs[m].db, g_eqs[m].on);
     LOG("core: equaliser for %s (%s)", m == 2 ? "headphones" : m == 1 ? "docked" : "handheld", g_eqs[m].on ? "on" : "off");
 }
+static const float *eqPresetDb(int p) { return p < EQ_PRESET_COUNT ? EQ_PRESETS[p].db : g_eq_saved[p - EQ_PRESET_COUNT].db; }
+// The phone changed the equaliser while the app is closed: the slot of the output in use
+// (handheld when the output isn't known), saved where the app reads it.
+static void eqFromPhone(int preset, bool on)
+{
+    int m = g_eq_slot >= 0 ? g_eq_slot : eqSlotNow();
+    if (m < 0) m = 0;
+    if (preset >= 0 && preset < EQ_PRESET_COUNT + g_eq_saved_n) {
+        memcpy(g_eqs[m].db, eqPresetDb(preset), sizeof g_eqs[m].db);
+        g_eqs[m].on = true;
+    } else if (preset < 0) {
+        g_eqs[m].on = on;
+    } else return;
+    g_eqs[m].have = true;
+    g_eq_slot = m;
+    eqSet(g_eqs[m].db, g_eqs[m].on);
+    static const char *const KEY[3] = {"eq_hand", "eq_dock", "eq_phones"};
+    char path[128];
+    snprintf(path, sizeof path, APP_DIR "/settings-%lld.json", tidalUserId());
+    json_t *o = json_load_file(path, 0, NULL);
+    if (!o) return;  // (no settings yet: the app makes them)
+    json_t *db = json_array();
+    for (int i = 0; i < EQ_BANDS; i++) json_array_append_new(db, json_real(g_eqs[m].db[i]));
+    json_object_set_new(o, KEY[m], json_pack("{s:b, s:o}", "on", g_eqs[m].on, "db", db));
+    if (json_dump_file(o, path, JSON_COMPACT) != 0) LOG("core: couldn't save the equaliser");
+    json_decref(o);
+    LOG("core: equaliser from the phone: slot %d %s, preset %d", m, g_eqs[m].on ? "on" : "off", preset);
+}
+static int eqPresetNow(int m)
+{
+    for (int p = 0; m >= 0 && p < EQ_PRESET_COUNT + g_eq_saved_n; p++) {
+        bool same = true;
+        for (int i = 0; i < EQ_BANDS; i++)
+            if (fabsf(eqPresetDb(p)[i] - g_eqs[m].db[i]) > 0.01f) same = false;
+        if (same) return p;
+    }
+    return -1;
+}
+// The sleep timer has ended (the music has faded out and paused): the console goes to sleep, as
+// by a short press of its power button, with the app open or closed (Luke, 18 Dec).
+static void saveQueue(void);
+static bool consoleSleep(void)
+{
+    struct stat dev;  // development: with this file on the card the console stays awake
+    if (stat(APP_DIR "/dev-nosleep", &dev) == 0) {
+        LOG("core: sleep timer done (dev-nosleep: staying awake)");
+        return true;
+    }
+    Result rc = hiddbgInitialize();
+    if (R_FAILED(rc)) {
+        LOG("core: sleep timer: hid:dbg %08x", rc);
+        return false;
+    }
+    HiddbgSleepButtonAutoPilotState st = {.buttons = 1};
+    rc = hiddbgSetSleepButtonAutoPilotState(&st);
+    svcSleepThread(150000000ull);
+    Result rc2 = hiddbgUnsetSleepButtonAutoPilotState();  // (never left held: that is the power menu)
+    hiddbgExit();
+    LOG("core: sleep timer: power button %08x, released %08x", rc, rc2);
+    return R_SUCCEEDED(rc);
+}
+static void sleepTimerCheck(void)
+{
+    static int seen = -1;
+    PlayerStatus ps;
+    playerStatus(&ps);
+    if (seen < 0 || ps.sleep_fired < seen) seen = ps.sleep_fired;
+    if (ps.sleep_fired == seen) return;
+    seen = ps.sleep_fired;
+    saveQueue();
+    if (!consoleSleep()) playerSleepFailed();
+}
 static void reloadEqSlots(void)
 {
     char path[128];
@@ -157,6 +243,7 @@ static void loadAudioSettings(void)
     playerSetNormalise((int)json_integer_value(json_object_get(o, "norm")) % 3);
     json_t *g = json_object_get(o, "gapless");
     playerSetGapless(!g || json_is_true(g));
+    playerSetAutoqueue(!json_is_false(json_object_get(o, "autoqueue")));
     playerSetCrossfade(json_is_true(json_object_get(o, "xfade_on")) ? (int)json_integer_value(json_object_get(o, "xfade_s")) : 0);
     json_t *eq = json_object_get(o, "eq");
     float db[EQ_BANDS] = {0};
@@ -414,7 +501,12 @@ static void stopActive(void)
 
 static void takeCommands(void)
 {
-    RemoteUi ui = {.screen = "plugin", .headless = true};
+    static RemoteUi ui;  // (big: the preset names)
+    int m = g_eq_slot;
+    ui = (RemoteUi){.screen = "plugin", .headless = true, .eq_on = m >= 0 && g_eqs[m].on, .eq_preset = eqPresetNow(m),
+                    .eq_out = m == 2 ? "Headphones" : m == 1 ? "Docked" : m == 0 ? "Handheld" : ""};
+    for (int p = 0; p < EQ_PRESET_COUNT + g_eq_saved_n && p < REMOTE_EQ_MAX; p++)
+        snprintf(ui.eq_names[ui.eq_count++], sizeof ui.eq_names[0], "%s", p < EQ_PRESET_COUNT ? EQ_PRESETS[p].name : g_eq_saved[p - EQ_PRESET_COUNT].name);
     remoteSetUi(&ui);
     RemoteCmd c;
     for (int n = 0; n < 8 && remoteTake(&c); n++) {
@@ -462,6 +554,7 @@ static void takeCommands(void)
             playerSetContextName(c.s);
             break;
         case RC_ADD: playerQueueAdd(c.items, c.count, c.a != 0); break;
+        case RC_EQ: eqFromPhone(c.a, c.b != 0); break;
         default: break;  // views and visualisers need the app's screen
         }
         free(c.items);
@@ -472,6 +565,7 @@ static int leave(int code, bool sockets)
 {
     LOG("core: returning to the wrapper (%d)", code);
     { FILE *g = fopen(GUARD_FILE, "w"); if (g) fclose(g); }
+    tidalNewForYouStop();
     netExit();
     if (sockets) socketExit();
     nifmExit();
@@ -657,6 +751,7 @@ int main(int argc, char **argv)
         takeCommands();
         pollLogin();
         if (g_fav_due) g_fav_due = false, tidalFavLoad();
+        sleepTimerCheck();
         if (!g_link_up && tick % 20 == 0) eqFollowOutput();  // (linked: the app does it)
         if (tick % 600 == 599) saveQueue();  // once a minute, in case the console is switched off
         sleepMs(g_link_up && !g_link_page_off ? 10 : 100);

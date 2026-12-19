@@ -43,6 +43,7 @@ static bool g_link_reset;  // the account changed: a restore is taken (at start 
 #define BUFFER_FRAMES 3072
 #define BUFFER_BYTES (BUFFER_FRAMES * 2 * sizeof(int16_t))
 #define BUFFER_ALLOC ((BUFFER_BYTES + 0xfff) & ~0xfff)
+#define NET_WAIT_S 180ull  // how long a lost network is waited for
 #define TAP_SIZE 16384  // mono history for the visualiser (power of two)
 
 // ---------------------------------------------------------------- ring buffer
@@ -179,17 +180,22 @@ static int onProgress(void *user, curl_off_t dltotal, curl_off_t dlnow, curl_off
 
 static bool fetchUrl(Source *s, CURL *c, const char *url, int64_t offset)
 {
+    // A lost network (docking swaps Wi-Fi for the cable) comes back: it keeps trying for
+    // NET_WAIT_S while what is buffered plays (Luke, 18 Dec). A refusal by the server gets 5 tries.
     s->url_written = 0;
-    for (int attempt = 0; attempt < 5 && !s->ring.abort; attempt++) {
+    size_t had = 0;
+    int refused = 0;
+    u64 t_lost = 0;
+    for (int attempt = 0; !s->ring.abort; attempt++) {
         int64_t from = offset + (int64_t)s->url_written;
         s->range_from = from;
         char range[48];
         curl_easy_reset(c);
         curl_easy_setopt(c, CURLOPT_URL, url);
         curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
-        curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
+        curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 6L);
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
-        curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 20L);
+        curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 10L);
         curl_easy_setopt(c, CURLOPT_FAILONERROR, 1L);
         curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, onBody);
         curl_easy_setopt(c, CURLOPT_WRITEDATA, s);
@@ -204,9 +210,15 @@ static bool fetchUrl(Source *s, CURL *c, const char *url, int64_t offset)
         if (rc == CURLE_OK) return true;
         if (s->ring.abort) return false;
         // Carries on from where it broke (HTTP range), so nothing is repeated.
-        LOG("player: download broke at %lld (%s), resuming (try %d)", (long long)(offset + s->url_written),
-            curl_easy_strerror(rc), attempt + 1);
-        svcSleepThread(500000000ull);
+        u64 now = armGetSystemTick();
+        if (s->url_written > had || !t_lost) t_lost = now, refused = attempt = 0;  // it got further: a new break
+        had = s->url_written;
+        if (attempt < 5 || attempt % 10 == 0)
+            LOG("player: download broke at %lld (%s), resuming (try %d)", (long long)(offset + s->url_written),
+                curl_easy_strerror(rc), attempt + 1);
+        if (rc == CURLE_HTTP_RETURNED_ERROR && ++refused >= 5) return false;
+        if (armTicksToNs(now - t_lost) > NET_WAIT_S * 1000000000ull) return false;
+        for (int i = 0; i < (attempt < 5 ? 10 : 30) && !s->ring.abort; i++) svcSleepThread(50000000ull);
     }
     return false;
 }
@@ -583,6 +595,26 @@ static double g_seek_to = -1;      // pending seek, seconds
 // Restored from the last run: the track shows paused at its place but isn't opened until Play.
 static bool g_restored;
 static double g_resume_at;  // where the next load starts (the restored place), 0 = the start
+
+// Autoqueue: when the list ends, the radio of its last track's artist carries on (Luke, 18 Dec).
+// The tracks join the end of the list, fetched as its last one plays.
+static bool g_autoqueue;
+static unsigned g_list_gen;        // bumps with every new list
+static Thread g_auto_thread;
+static bool g_auto_running;        // the thread needs joining
+static volatile bool g_auto_busy;
+static unsigned g_auto_gen;        // the list it is for
+static char g_auto_seed[64], g_auto_artist[24];
+static u64 g_auto_failed;          // when the last try failed
+static char g_auto_hold[64];       // the queue was cleared during this track: nothing joins until it is ending
+
+// Sleep timer: counts from when it is set, whatever plays. The music fades out over the last
+// SLEEP_FADE_S, then pauses; the background player then puts the console to sleep, or the app
+// where there is none or it could not (status.sleep_fired, sleep_failed).
+#define SLEEP_FADE_S 300.0
+static u64 g_sleep_at;   // system tick, 0 = off
+static double g_sleep_fade = SLEEP_FADE_S;  // seconds of fade (a short timer has a shorter one)
+static float g_sleep_gain = 1.f;
 
 enum { CMD_NONE, CMD_LOAD };
 
@@ -1019,6 +1051,127 @@ static bool albumRun(const Source *a, const Source *b)
            a->track.disc == b->track.disc && a->track.track_no && b->track.track_no == a->track.track_no + 1;
 }
 
+// ---- autoqueue
+
+static void autoMain(void *arg)
+{
+    (void)arg;
+    tidalQuietThread();
+    ItemList l = {0};
+    bool ok = g_auto_artist[0] && tidalArtistRadio(g_auto_artist, &l) && l.count > 0;
+    if (!ok) {  // no artist radio: the track's own
+        itemListFree(&l);
+        memset(&l, 0, sizeof l);
+        ok = tidalTrackRadio(g_auto_seed, &l) && l.count > 0;
+    }
+    int added = 0;
+    mutexLock(&g_lock);
+    if (ok && g_auto_gen == g_list_gen && g_queue && g_order) {
+        Item *q = realloc(g_queue, sizeof(Item) * (size_t)(g_queue_count + l.count));
+        if (q) g_queue = q;
+        int *o = realloc(g_order, sizeof(int) * (size_t)(g_order_count + l.count));
+        if (o) g_order = o;
+        for (int i = 0; q && o && i < l.count; i++) {
+            const Item *it = &l.items[i];
+            bool dup = it->kind != ITEM_TRACK || !it->available;
+            for (int k = 0; k < g_queue_count && !dup; k++) dup = strcmp(g_queue[k].id, it->id) == 0;
+            if (dup) continue;
+            g_queue[g_queue_count] = *it;
+            g_order[g_order_count++] = g_queue_count++;
+            added++;
+        }
+        g_status.count = g_queue_count;
+    }
+    g_auto_failed = added ? 0 : armGetSystemTick();
+    mutexUnlock(&g_lock);
+    itemListFree(&l);
+    LOG("player: autoqueue: %d track(s) of radio added", added);
+    g_auto_busy = false;
+}
+
+static void autoJoin(void)
+{
+    if (!g_auto_running) return;
+    threadWaitForExit(&g_auto_thread);
+    threadClose(&g_auto_thread);
+    g_auto_running = false;
+}
+
+// Starts the fetch if the list is running out (player thread). ending: the track is over or nearly.
+static void autoTick(bool ending)
+{
+    if (g_auto_busy) return;
+    autoJoin();
+    mutexLock(&g_lock);
+    bool want = g_autoqueue && g_repeat == REPEAT_OFF && g_queue && g_order_count && g_pos + 2 >= g_order_count &&
+                (ending || strcmp(g_auto_hold, g_status.track.id) != 0) &&
+                (!g_auto_failed || armTicksToNs(armGetSystemTick() - g_auto_failed) > 30000000000ull);
+    if (want) {
+        // After tracks already in it: from the last of the list, or (nothing new came) the one playing.
+        const Item *seed = g_auto_failed && g_status.track.id[0] ? &g_status.track : &g_queue[g_order[g_order_count - 1]];
+        snprintf(g_auto_seed, sizeof g_auto_seed, "%s", seed->id);
+        snprintf(g_auto_artist, sizeof g_auto_artist, "%s", seed->artist_id);
+        g_auto_gen = g_list_gen;
+        LOG("player: the list is ending, fetching the radio of %s (%s)", seed->artist, seed->title);
+    }
+    mutexUnlock(&g_lock);
+    if (!want) return;
+    g_auto_busy = true;
+    if (R_FAILED(threadCreate(&g_auto_thread, autoMain, NULL, NULL, 0x80000, 0x2C, -2))) {
+        g_auto_busy = false;
+        return;
+    }
+    g_auto_running = true;
+    if (R_FAILED(threadStart(&g_auto_thread))) {
+        threadClose(&g_auto_thread);
+        g_auto_running = g_auto_busy = false;
+    }
+}
+
+// ---- sleep timer (player thread)
+
+// How loud the music is now: 1, or falling over the last minutes. Even steps to the ear.
+static float sleepGainNow(void)
+{
+    u64 at = g_sleep_at, now = armGetSystemTick();
+    if (!at) return 1.f;
+    double left = at > now ? armTicksToNs(at - now) / 1e9 : 0;
+    if (left >= g_sleep_fade) return 1.f;
+    float x = (float)(left / g_sleep_fade);
+    return x * x * x;
+}
+
+static void sleepTick(void)
+{
+    if (!g_sleep_at) return;
+    mutexLock(&g_lock);
+    u64 now = armGetSystemTick();
+    if (g_sleep_at && now >= g_sleep_at && g_status.state != PLAYER_LOADING) {
+        bool late = armTicksToNs(now - g_sleep_at) > 60000000000ull;  // the console slept through it
+        g_sleep_at = 0;
+        g_status.sleep_min = 0;
+        if (!late) {
+            if (g_status.state == PLAYER_PLAYING) g_status.state = PLAYER_PAUSED;
+            g_status.sleep_fired++;
+        }
+        LOG("player: sleep timer %s", late ? "passed while asleep: dropped" : "done: paused");
+    }
+    mutexUnlock(&g_lock);
+}
+
+static void sleepFade(int16_t *pcm, size_t frames)
+{
+    float to = sleepGainNow(), from = g_sleep_gain;
+    if (to > from + 0.1f) to = from + 0.1f;  // set again or switched off during the fade: back up gently
+    g_sleep_gain = to;
+    if (from >= 1.f && to >= 1.f) return;
+    for (size_t i = 0; i < frames; i++) {
+        float g = from + (to - from) * (float)i / (float)frames;
+        pcm[2 * i] = (int16_t)lrintf(pcm[2 * i] * g);
+        pcm[2 * i + 1] = (int16_t)lrintf(pcm[2 * i + 1] * g);
+    }
+}
+
 // Plays until the list ends or what should play changes, moving on through the tracks that
 // were opened early. Returns 1 if the last track ended by itself, 0 if interrupted, -1 on error.
 #define MIX_FRAMES 1024
@@ -1030,6 +1183,7 @@ static int playLoop(u32 generation)
     double fade_total = 0, fade_done = 0;  // frames
     for (;;) {
         if (g_generation != generation || !g_running) return 0;
+        sleepTick();
         Source *a = CUR, *b = NXT;
         mutexLock(&g_lock);
         bool paused = g_status.state == PLAYER_PAUSED;
@@ -1065,6 +1219,11 @@ static int playLoop(u32 generation)
             continue;
         }
         double t = sourceTime(a), dur = a->duration;
+        static int auto_n;
+        if (!fading && t > 2 && ++auto_n >= 32) {
+            auto_n = 0;
+            autoTick(dur > 0 && t > dur - xf - 45);
+        }
         if (!fading && g_prep_state != PREP_WORKING && g_prep_state != PREP_NONE && ++recheck >= 64) {
             // The queue changed since the next track was opened: open the new one instead.
             recheck = 0;
@@ -1075,6 +1234,13 @@ static int playLoop(u32 generation)
             if (have && strcmp(next.id, g_prep_id) != 0) {
                 LOG("player: next track is now %s", next.title);
                 prepCancel();
+            } else if (have && g_prep_state == PREP_FAILED) {  // the network may be back
+                static u64 again;
+                u64 now = armGetSystemTick();
+                if (armTicksToNs(now - again) > 10000000000ull) {
+                    again = now;
+                    prepCancel();
+                }
             }
         }
         mutexLock(&g_lock);
@@ -1118,6 +1284,7 @@ static int playLoop(u32 generation)
         }
         if (n > 0) {
             eqProcess(mix, (size_t)n, g_out_rate);
+            sleepFade(mix, (size_t)n);
             meterFeed(mix, (size_t)n);
             writePcm(mix, (size_t)n);
             Source *shown = fading ? b : a;
@@ -1206,9 +1373,14 @@ static void playIndex(int index, u32 generation)
     tidalStreamFree(&s->stream);
     s->ring.file_size = 0;
     s->track = track;
-    if (!tidalStreamInfo(track.id, quality, &s->stream)) {
-        setState(PLAYER_ERROR, s->stream.error);
-        return;
+    for (u64 t0 = armGetSystemTick(); !tidalStreamInfo(track.id, quality, &s->stream);) {
+        // No network (it is changing over): wait for it, as a download does.
+        if (g_generation != generation || !g_running) return;
+        if (strncmp(s->stream.error, "network", 7) != 0 || armTicksToNs(armGetSystemTick() - t0) > 60000000000ull) {
+            setState(PLAYER_ERROR, s->stream.error);
+            return;
+        }
+        for (int i = 0; i < 20 && g_generation == generation && g_running; i++) svcSleepThread(50000000ull);
     }
     if (g_generation != generation) return;
     mutexLock(&g_lock);
@@ -1246,6 +1418,16 @@ static void playIndexRun(u32 generation)
     if (ended == 1 && g_generation == generation) {
         LOG("player: track ended at %.1f s", g_status.position);
         mutexLock(&g_lock);
+        Item more;
+        bool dry = g_autoqueue && g_repeat != REPEAT_ONE && !peekNextLocked(&more);
+        mutexUnlock(&g_lock);
+        if (dry) {  // the radio hasn't come yet (a short track, or a slow network)
+            g_auto_failed = 0;
+            autoTick(true);
+            while (g_auto_busy && g_generation == generation && g_running) svcSleepThread(20000000ull);
+            if (g_generation != generation) return;
+        }
+        mutexLock(&g_lock);
         if (g_repeat == REPEAT_ONE || advanceLocked(false)) {
             g_command = CMD_LOAD;
             g_keep_tail = true;
@@ -1277,7 +1459,10 @@ static void playerMain(void *arg)
             condvarWakeAll(&g_idle);
             mutexUnlock(&g_lock);
         }
-        else svcSleepThread(20000000ull);
+        else {
+            sleepTick();
+            svcSleepThread(20000000ull);
+        }
     }
 }
 
@@ -1335,6 +1520,7 @@ void playerExit(void)
         threadWaitForExit(&g_thread);
         threadClose(&g_thread);
     }
+    autoJoin();
     prepCancel();
     audoutStopAudioOut();
     audoutExit();
@@ -1368,6 +1554,9 @@ void playerPlayList(const Item *items, int count, int start)
     LINKED(lcall(LF_PLAYLIST, start, 0, 0, 0, NULL, items, count, NULL); return);
     mutexLock(&g_lock);
     free(g_queue);
+    g_list_gen++;
+    g_auto_failed = 0;
+    g_auto_hold[0] = 0;
     g_queue = malloc(sizeof(Item) * (size_t)(count > 0 ? count : 1));
     g_queue_count = 0;
     int new_start = 0;
@@ -1481,6 +1670,8 @@ void playerResetAccount(void)
     g_order = NULL;
     g_queue_count = g_order_count = g_uq_count = g_uq_cap = g_pos = g_index = 0;
     g_play_uq = false;
+    g_list_gen++;
+    g_sleep_at = 0;
     g_uq_item = (Item){0};
     g_status = (PlayerStatus){0};
     mutexUnlock(&g_lock);
@@ -1547,6 +1738,33 @@ void playerSetRepeat(int mode)
     g_repeat = mode;
     g_status.repeat = mode;
     mutexUnlock(&g_lock);
+}
+
+void playerSetAutoqueue(bool on)
+{
+    LINKED(lcall(LF_AUTOQ, on, 0, 0, 0, NULL, NULL, 0, NULL); return);
+    mutexLock(&g_lock);
+    g_autoqueue = on;
+    g_auto_failed = 0;
+    mutexUnlock(&g_lock);
+}
+
+void playerSleepFailed(void)
+{
+    mutexLock(&g_lock);
+    g_status.sleep_failed++;
+    mutexUnlock(&g_lock);
+}
+
+void playerSetSleep(int seconds)
+{
+    LINKED(lcall(LF_SLEEP, seconds, 0, 0, 0, NULL, NULL, 0, NULL); return);
+    mutexLock(&g_lock);
+    g_sleep_fade = seconds > 0 && seconds / 3.0 < SLEEP_FADE_S ? seconds / 3.0 : SLEEP_FADE_S;
+    g_sleep_at = seconds > 0 ? armGetSystemTick() + armNsToTicks((u64)seconds * 1000000000ull) : 0;
+    g_status.sleep_min = seconds > 0 ? (seconds + 59) / 60 : 0;
+    mutexUnlock(&g_lock);
+    LOG("player: sleep timer %d s", seconds);
 }
 
 void playerSetNormalise(int mode)
@@ -1754,6 +1972,20 @@ void playerQueueRemove(int section, int index)
     mutexUnlock(&g_lock);
 }
 
+bool playerQueueRemoveTag(long long tag)
+{
+    LINKED(return lcall(LF_QREMOVETAG, 0, 0, 0, (double)tag, NULL, NULL, 0, NULL) != 0);  // (tags fit a double exactly)
+    bool found = false;
+    mutexLock(&g_lock);
+    for (int i = 0; tag && i < g_uq_count && !found; i++)
+        if (g_uq[i].updated == tag) {
+            uqRemoveLocked(i, 1);
+            found = true;
+        }
+    mutexUnlock(&g_lock);
+    return found;
+}
+
 bool playerQueueNext(int section, int index, const char *id)
 {
     LINKED(return lcall(LF_QNEXT, section, index, 0, 0, id, NULL, 0, NULL) != 0);
@@ -1806,6 +2038,8 @@ void playerQueueClear(void)
     mutexLock(&g_lock);
     undoSaveLocked();
     uqRemoveLocked(0, g_uq_count);
+    snprintf(g_auto_hold, sizeof g_auto_hold, "%s", g_status.track.id);
+    g_list_gen++;  // (a radio on its way is not wanted)
     // The rest of the list too; the track playing carries on (a next track opened early
     // for gapless no longer matches, so it is dropped).
     int n = upcomingLocked();
@@ -1916,6 +2150,7 @@ bool playerRestore(const char *path)
     free(g_queue);
     free(g_order);
     free(g_uq);
+    g_list_gen++;
     g_queue = q;
     g_queue_count = h.queue_count;
     g_order = order;
@@ -1948,6 +2183,8 @@ void playerStatus(PlayerStatus *out)
     LINKED(linkStatus(out); return);
     mutexLock(&g_lock);
     *out = g_status;
+    u64 now = armGetSystemTick();
+    out->sleep_left = g_sleep_at > now ? (int)(armTicksToNs(g_sleep_at - now) / 1000000000ull) + 1 : 0;
     mutexUnlock(&g_lock);
 }
 

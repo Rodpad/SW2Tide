@@ -772,11 +772,15 @@ typedef struct {
     float until;   // how far across it starts to break down
     float gone;    // how much of it has: 0 whole .. 1 nothing left
     float pace, owed;  // how fast, and the flakes due
+    float twist, whirl;  // the turning a puff gave it, and how fast it is turning from that now
     float torn[7];  // how ragged its edge is, across it
-    uint8_t kind, shade;
+    float wide, cup, lean;  // its own width, how far it cups and how it bends to one side, so no two are quite alike
+    uint8_t kind, shade, form;
     bool on;
 } Petal;
 typedef struct { float x, y, vx, vy, spin, rate, flip, flip_rate, size, age, life; uint32_t from, ash; uint8_t form; bool on; } Flake;
+// Petals come in several outlines (Luke: the game's vary more), each with its own width and cup.
+#define FORMS 6
 #define PETALS 420
 #define FLAKES 2400
 #define CHROMAS 4
@@ -820,9 +824,10 @@ static void petalAdd(int kind, float x, float y, float vx)
     float z = frand();
     z = 0.45f + 0.5f * z + 0.75f * z * z * z * z;  // mostly far and small, a few close by
     *p = (Petal){.x = x, .y = y, .vx = vx * z, .vy = 40 * (frand() - 0.5f), .spin = frand(), .rate = 0.5f * (frand() - 0.5f),
-                 .flip = frand(), .flip_rate = 0.2f + 0.45f * frand(), .depth = z, .size = z * (9 + 5 * frand()),
+                 .flip = frand(), .flip_rate = 0.2f + 0.45f * frand(), .depth = z, .size = z * (7.7f + 4.2f * frand()),
                  .until = fmaxf(x + 60, SCREEN_W * (0.22f + 0.85f * frand())), .pace = 0.45f + 0.35f * frand(),
-                 .kind = (uint8_t)kind, .shade = (uint8_t)(rand() % 3), .on = true};
+                 .wide = 0.86f + 0.3f * frand(), .cup = 0.16f + 0.26f * frand(), .lean = 0.3f * (frand() - 0.5f),
+                 .kind = (uint8_t)kind, .shade = (uint8_t)(rand() % 3), .form = (uint8_t)(rand() % FORMS), .on = true};
     for (int i = 0; i < 7; i++) p->torn[i] = 0.34f * frand();
 }
 
@@ -832,23 +837,25 @@ static void petalAdd(int kind, float x, float y, float vx)
 #define ALONG_SMALL 10
 #define ASHES 5  // steps from its colour to ash
 #define BUMP 46.f  // how deep its surface looks, in steps of light for a slope of 1
-static float g_petal_w[65];  // half its width, foot to tip
+static float g_petal_w[FORMS][2][65];  // half its width, foot to tip, on either side of its middle
 
-static float petalWidth(float u)  // u -1 foot .. 1 tip
+static float petalWidth(int form, int side, float u)  // u -1 foot .. 1 tip
 {
     float at = (fminf(1, fmaxf(-1, u)) + 1) * 32;
     int i = at >= 64 ? 63 : (int)at;
-    return g_petal_w[i] + (g_petal_w[i + 1] - g_petal_w[i]) * (at - i);
+    const float *w = g_petal_w[form][side];
+    return w[i] + (w[i + 1] - w[i]) * (at - i);
 }
 
-// What a petal's surface is like (Luke: bump-mapped, as the game's petals look; worked out here,
-// nothing of theirs): broad soft folds that fan out from its foot, fine veins that fork on the
-// way to the tip, crinkles between, and a ruffled edge. Kept as slopes at three sizes.
+// What a petal's surface is like (Luke: as the game's petals look; worked out here, nothing of
+// theirs): soft and velvety, in a few broad folds that fan out from its foot, with a lip that
+// rolls over at the end and only faint veins, which fork on the way there. (Veins cut deep and
+// dark made them look like striped seeds.) Kept as slopes at three sizes.
 #define SKINS 3
 static const int SKIN_SIZE[SKINS] = {32, 64, 128};
 static GfxSlope g_skin[32 * 32 + 64 * 64 + 128 * 128];
 static const GfxSlope *const g_skins[SKINS] = {g_skin, g_skin + 32 * 32, g_skin + 32 * 32 + 64 * 64};
-static float g_petal_iw[65];  // 1 / petalWidth
+static float g_petal_iw[FORMS][2][65];  // 1 / petalWidth
 static uint32_t g_petal_ramp[CHROMAS][3][ASHES][GFX_RAMP];
 #define PETAL_BUMPS 3200
 static GfxBump *g_gb;
@@ -875,23 +882,33 @@ static float skinVein(float at)  // 1 on a vein, every whole number, falling awa
 
 static float skinHeight(float u, float v, float *vein)  // u 0 foot .. 1 tip, v -1 .. 1
 {
-    float bend = v + 0.10f * skinNoise(u * 3, v * 2 + 9) * u;
-    float fork = fminf(1, fmaxf(0, (u - 0.35f) * 3));
-    *vein = skinVein(bend * 5) * (1 - 0.35f * u) + 0.75f * fork * skinVein(bend * 5 + 0.5f) + 0.4f * fork * u * skinVein(bend * 10 + 0.25f);
-    float fold = 0.07f * sinf(bend * 8.2f + 1.3f * skinNoise(u * 2 + 5, v)) * (0.35f + u);
-    float crinkle = 0.030f * skinNoise(u * 9, bend * 13) + 0.010f * skinNoise(u * 21, bend * 30);
-    float rim = fmaxf(fmaxf(0, u - 0.72f) / 0.28f, fmaxf(0, fabsf(v) - 0.7f) / 0.3f);
-    float ruffle = 0.07f * rim * rim * sinf(v * 13 + 8 * u + 2 * skinNoise(u * 4, v * 4));
-    return fold + crinkle + ruffle - 0.030f * *vein - 0.10f * expf(-40 * v * v) * (1 - u);
+    float bend = v + 0.16f * skinNoise(u * 2.2f, v * 1.5f + 9) * u;
+    float fork = fminf(1, fmaxf(0, (u - 0.3f) * 2.5f));
+    *vein = skinVein(bend * 4.5f) * (1 - 0.6f * u) + 0.6f * fork * skinVein(bend * 4.5f + 0.5f) * (1 - 0.4f * u);
+    float fold = 0.125f * sinf(bend * 4.6f + 0.7f + 1.6f * skinNoise(u * 1.6f + 5, v * 0.8f)) * (0.25f + 0.9f * u);
+    float dent = 0.15f * skinNoise(u * 2.6f + 31, v * 1.7f + 3) * u;
+    float grain = 0.007f * skinNoise(u * 11, bend * 10);
+    float rim = fmaxf(fmaxf(0, u - 0.74f) / 0.26f, fmaxf(0, fabsf(v) - 0.74f) / 0.26f);
+    float lip = -0.085f * rim * rim * (1 + 0.8f * sinf(v * 5 + 3 * u + 2 * skinNoise(u * 2, v * 2)));
+    return fold + dent + grain + lip - 0.010f * *vein - 0.10f * expf(-12 * v * v) * (1 - u) * (1 - u);
 }
 
 // Its shade from place to place (Luke: shades of the one colour, as a real petal): deep at the
-// foot and along the middle, paler to the tip and the rim, in soft streaks and blotches.
+// foot, where it is thick, and paler to the tip and the thin rim, where light comes through.
 static float skinShade(float u, float v)
 {
-    float streak = skinNoise(u * 2.2f + 3, v * 7 + 11), blotch = skinNoise(u * 4 + 20, v * 3 + 7);
-    float rim = fmaxf(fmaxf(0, u - 0.6f) / 0.4f, fmaxf(0, fabsf(v) - 0.55f) / 0.45f);
-    return -36 * (1 - u) * (1 - u) + 24 * u * u + 20 * rim * rim - 11 * expf(-14 * v * v) * (1 - 0.6f * u) + 16 * streak + 11 * blotch;
+    float streak = skinNoise(u * 1.4f + 3, v * 4 + 11), blotch = skinNoise(u * 2.6f + 20, v * 2 + 7);
+    float rim = fmaxf(fmaxf(0, u - 0.66f) / 0.34f, fmaxf(0, fabsf(v) - 0.62f) / 0.38f);
+    return -58 * (1 - u) * (1 - u) + 12 * u * u + 22 * rim * rim * rim - 6 * expf(-9 * v * v) * (1 - u) + 6 * streak + 7 * blotch;
+}
+
+// The same colour, richer: what light does on its way through a petal.
+static uint32_t richer(uint32_t c, float k)
+{
+    float r = c & 255, g = c >> 8 & 255, b = c >> 16 & 255, grey = 0.3f * r + 0.59f * g + 0.11f * b;
+    #define RICH(x) ((uint32_t)fminf(255, fmaxf(0, x + (x - grey) * k)))
+    return RGB(RICH(r), RICH(g), RICH(b));
+    #undef RICH
 }
 
 static void petalSkins(void)
@@ -913,41 +930,46 @@ static void petalSkins(void)
             for (int j = 1; j <= n; j++) {
                 float du = (h[(i + 1) * w + j] - h[(i - 1) * w + j]) * n / 4, dv = (h[i * w + j + 1] - h[i * w + j - 1]) * n / 4;
                 *out++ = (GfxSlope){(int8_t)(127 * fmaxf(-1, fminf(1, du / 2))), (int8_t)(127 * fmaxf(-1, fminf(1, dv / 2))),
-                                    (int8_t)fmaxf(-60, fminf(60, skinShade((i - 0.5f) / n, 2 * (j - 0.5f) / n - 1) - 11 * vein[i * w + j])), 0};
+                                    (int8_t)fmaxf(-60, fminf(60, skinShade((i - 0.5f) / n, 2 * (j - 0.5f) / n - 1) - 8 * vein[i * w + j])), 0};
             }
     }
     free(h);
     free(vein);
-    for (int i = 0; i <= 64; i++) g_petal_iw[i] = 1 / fmaxf(0.02f, petalWidth((i + 0.5f) / 32 - 1));
-    // From in shadow, through its two colours, to a little satin shine.
+    for (int f = 0; f < FORMS; f++)
+        for (int i = 0; i <= 64; i++)
+            for (int e = 0; e < 2; e++) g_petal_iw[f][e][i] = 1 / fmaxf(0.02f, petalWidth(f, e, (i + 0.5f) / 32 - 1));
+    // From in shadow, through a rich glow (light coming through) to its light colour, and a velvet sheen.
     for (int k = 0; k < CHROMAS; k++)
         for (int s = 0; s < 3; s++)
             for (int a = 0; a < ASHES; a++)
                 for (int i = 0; i < GFX_RAMP; i++) {
                     float ash = a / (ASHES - 1.f);
                     uint32_t dark = tone(CHROMA[k][s][1], ASH[1], ash), light = tone(CHROMA[k][s][0], ASH[0], ash);
-                    g_petal_ramp[k][s][a][i] = i < 24 ? tone(tone(dark, RGB(0, 0, 0), 0.5f), dark, i / 24.f)
-                                             : i < 88 ? tone(dark, light, (i - 24) / 64.f)
-                                                      : tone(light, RGB(255, 250, 244), (i - 88) / 40.f * 0.5f);  // paler, then a satin shine
+                    uint32_t glow = richer(tone(dark, light, 0.52f), 0.35f * (1 - ash));
+                    g_petal_ramp[k][s][a][i] = i < 20 ? tone(tone(dark, RGB(0, 0, 0), 0.45f), dark, i / 20.f)
+                                             : i < 56 ? tone(dark, glow, (i - 20) / 36.f)
+                                             : i < 98 ? tone(glow, light, (i - 56) / 42.f)
+                                                      : tone(light, RGB(255, 250, 244), (i - 98) / 30.f * 0.34f);
                 }
 }
 
 // The points along an unbroken petal, worked out once: u, half its width and how far it curls.
-typedef struct { float u, w, c; } Along;
-static Along g_along[2][ALONG + 1];  // small and big petals
+typedef struct { float u, w[2], c; } Along;
+static Along g_along[FORMS][2][ALONG + 1];  // small and big petals
 
-typedef struct { float x, y, len, ca, sa, ct, st, curl; } PetalPose;
+typedef struct { float x, y, len, ca, sa, ct, st, curl, wid; int form; } PetalPose;
 static PetalPose petalPose(const Petal *p)
 {
     float ct = fsin(p->flip + 0.25f), st = fsin(p->flip);
-    return (PetalPose){p->x, p->y, p->size, fsin(p->spin + 0.25f), fsin(p->spin), ct, st, 0.26f * p->size * st};
+    return (PetalPose){p->x, p->y, p->size, fsin(p->spin + 0.25f), fsin(p->spin), ct, st, p->size * (p->cup * st + p->lean * ct),
+                       0.66f * p->size * p->wide, p->form};
 }
 
 // (u runs slower near both ends, so evenly spaced points make them round)
 static GfxPoint petalAt(const PetalPose *o, float u, float v)
 {
     u = fsin(0.25f * fminf(1, fmaxf(-1, u)));
-    float a = u * o->len, b = 0.66f * o->len * petalWidth(u) * (v * o->ct + 0.5f * (v * v - 0.3f) * o->st) + o->curl * (u * u - 0.3f);
+    float a = u * o->len, b = o->wid * petalWidth(o->form, v > 0, u) * (v * o->ct + 0.5f * (v * v - 0.3f) * o->st) + o->curl * (u * u - 0.3f);
     return (GfxPoint){o->x + a * o->ca - b * o->sa, o->y + a * o->sa + b * o->ca};
 }
 
@@ -956,7 +978,7 @@ static void petalDraw(const Petal *p)
     float r = p->size * 1.4f;
     if (p->x < -r || p->y < -r || p->x > SCREEN_W + r || p->y > SCREEN_H + r) return;
     PetalPose o = petalPose(p);
-    int bands = p->size > 9 ? 4 : 3, along = p->size > 9 ? ALONG : ALONG_SMALL;
+    int bands = p->size > 8 ? 4 : 3, along = p->size > 8 ? ALONG : ALONG_SMALL;
     float across = 2 * p->size * gfxScale();  // its length in real pixels
     int skin = across > 80 ? 2 : across > 36 ? 1 : 0;
     // The light comes from the upper left; seen from behind, what was raised is sunk.
@@ -995,16 +1017,19 @@ static void petalDraw(const Petal *p)
         for (int e = 2; e >= 0; e--) {  // in its middle, which says which side this is, then at its edges
             float v = e == 2 ? mid : e ? v1 : v0;
             float tx = o.ct + v * o.st, tz = o.st - v * o.ct, face = (0.42f * tz + 0.9f * tx) / sqrtf(tx * tx + tz * tz + 0.0001f);
-            if (e == 2) back = face > 0 ? 1 : -0.72f;  // (its back is duller)
-            else lit[e] = fmaxf(0, face * back);
+            if (e == 2) back = face > 0 ? 1 : -0.8f;  // (its back is duller)
+            else {  // soft at the turn, as velvet is, and never dark: light comes through it
+                face = fmaxf(0, face * back);
+                lit[e] = 0.34f + 0.66f * face * (1.5f - 0.5f * face);
+            }
         }
         float m0 = v0 * o.ct + 0.5f * (v0 * v0 - 0.3f) * o.st, m1 = v1 * o.ct + 0.5f * (v1 * v1 - 0.3f) * o.st, dm = m1 - m0;
         if (fabsf(dm) < 0.004f) dm = dm < 0 ? -0.004f : 0.004f;
         GfxBump *bump = &g_gb[g_gbn++];
-        *bump = (GfxBump){o.x, o.y, o.ca, o.sa, 1 / o.len, o.curl, g_petal_iw, 1 / (0.66f * o.len), m0, (v1 - v0) / dm, v0, v1,
-                          24 + 60 * lit[0], 60 * (lit[1] - lit[0]) / (v1 - v0), dm > 0 ? BUMP * la : -BUMP * la, BUMP * lb,
+        *bump = (GfxBump){o.x, o.y, o.ca, o.sa, 1 / o.len, o.curl, g_petal_iw[o.form][mid > 0], 1 / o.wid, m0, (v1 - v0) / dm, v0, v1,
+                          18 + 70 * lit[0], 70 * (lit[1] - lit[0]) / (v1 - v0), dm > 0 ? BUMP * la : -BUMP * la, BUMP * lb,
                           g_skins[skin], SKIN_SIZE[skin]};
-        m0 *= 0.66f * o.len, m1 *= 0.66f * o.len;
+        m0 *= o.wid, m1 *= o.wid;
         float t0 = p->torn[k * 6 / bands], t1 = p->torn[(k + 1) * 6 / bands], e0 = 1, e1 = 1;
         if (!whole) {  // ragged where it has broken off
             e0 = fminf(1, front - t0), e1 = fminf(1, front - t1);
@@ -1024,9 +1049,9 @@ static void petalDraw(const Petal *p)
             if (steps > ALONG) steps = ALONG;
             GfxPoint *q = g_gp + g_gpn;
             if (whole) {
-                const Along *l = g_along[p->size > 9];
+                const Along *l = g_along[p->form][p->size > 8];
                 for (int i = 0; i <= steps; i++) {
-                    float a = l[i].u * o.len, c = o.curl * l[i].c, e = m0 * l[i].w + c, f = m1 * l[i].w + c;
+                    float a = l[i].u * o.len, c = o.curl * l[i].c, e = m0 * l[i].w[v0 > 0] + c, f = m1 * l[i].w[v1 > 0] + c;
                     float ax = o.x + a * o.ca, ay = o.y + a * o.sa;
                     q[i] = (GfxPoint){ax - e * o.sa, ay + e * o.ca};
                     q[2 * steps + 1 - i] = (GfxPoint){ax - f * o.sa, ay + f * o.ca};
@@ -1115,15 +1140,31 @@ static void drawGommage(bool fresh, float dt)
             g_gq = malloc(GOM_POLYS * sizeof *g_gq);
             g_gb = malloc(PETAL_BUMPS * sizeof *g_gb);
         }
-        for (int i = 0; i <= 64; i++) {  // a narrow foot, widest past the middle, a rounded end with the hint of a point
-            float t = i / 64.f;
-            g_petal_w[i] = 1.12f * powf(t, 0.8f) * powf(1 - powf(t, 3.4f), 0.62f) * 1.25f;
-        }
-        for (int big = 0; big < 2; big++)
-            for (int i = 0, n = big ? ALONG : ALONG_SMALL; i <= n; i++) {
-                float u = fsin(0.25f * (2.f * i / n - 1));
-                g_along[big][i] = (Along){u, petalWidth(u), u * u - 0.3f};
+        // Rose petals, as the game's are (looked at on its own site, drawn here from scratch): short
+        // and broad, nearly as wide as long, out quickly from a small foot to a blunt end, and
+        // never quite regular: each side has its own swell and its own slight lumps. A round
+        // shell, a shield widest near the end, a fan with a flat end, an oval, a narrow one as if
+        // half folded, and a squarish one. {how wide, how fast out of the foot, how blunt, how round}
+        static const float form[FORMS][4] = {{1.34f, 0.45f, 5, 0.42f}, {1.26f, 0.62f, 3.2f, 0.5f}, {1.38f, 0.85f, 7, 0.34f},
+                                             {1.12f, 0.5f, 2.4f, 0.56f}, {0.74f, 0.6f, 2.8f, 0.6f}, {1.22f, 0.36f, 8, 0.36f}};
+        for (int f = 0; f < FORMS; f++) {
+            for (int e = 0; e < 2; e++) {
+                float top = 0, a = 1.7f * f + 2.9f * e, swell = 1 + (e ? 0.09f : -0.09f) * fsin(0.37f * f + 0.1f);
+                float *w = g_petal_w[f][e];
+                for (int i = 0; i <= 64; i++) {
+                    float t = i / 64.f;
+                    w[i] = powf(t, form[f][1]) * powf(1 - powf(t, form[f][2]), form[f][3]) *
+                           (1 + 0.055f * sinf(a + 7.3f * t) + 0.04f * sinf(2.3f * a + 15.1f * t) + 0.025f * sinf(0.7f * a + 27 * t));
+                    top = fmaxf(top, w[i]);
+                }
+                for (int i = 0; i <= 64; i++) w[i] *= form[f][0] * swell / top;
             }
+            for (int big = 0; big < 2; big++)
+                for (int i = 0, n = big ? ALONG : ALONG_SMALL; i <= n; i++) {
+                    float u = fsin(0.25f * (2.f * i / n - 1));
+                    g_along[f][big][i] = (Along){u, {petalWidth(f, 0, u), petalWidth(f, 1, u)}, u * u - 0.3f};
+                }
+        }
         petalSkins();
         gust = shed = secs = 0;
         kind = 0;
@@ -1186,8 +1227,12 @@ static void drawGommage(bool fresh, float dt)
         }
         p->x += (p->vx + 16 * fsin(p->flip)) * dt;
         p->y += (p->vy + 12 * fsin(p->flip + 0.25f)) * dt;
-        p->spin += p->rate * dt * (1 + gust + 2 * tumble);
-        p->flip += p->flip_rate * dt * (1 + 1.4f * gust + 3 * tumble);
+        // A puff doesn't spin it up and drop it (Luke: they turned too quickly, then stopped too
+        // quickly): it gives it some turning, which it picks up over a moment and loses slowly.
+        p->twist += 0.8f * tumble * dt - p->twist * fminf(1, dt / 1.8f);
+        p->whirl += (p->twist - p->whirl) * fminf(1, dt / 0.4f);
+        p->spin += p->rate * dt * (1 + 0.6f * gust + p->whirl);
+        p->flip += p->flip_rate * dt * (1 + 0.8f * gust + 1.4f * p->whirl);
         if (p->x > p->until) petalShed(p, dt);
     }
     for (int i = 0; i < FLAKES; i++) {

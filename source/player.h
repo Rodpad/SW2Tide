@@ -22,6 +22,10 @@ typedef struct {
     int queue_count;    // tracks waiting in the user's queue
     char context[128];  // what the list being played is called ("Playing from")
     bool ended;         // the queue ran out on its own (not stopped by the user)
+    int sleep_min;      // the sleep timer as it was set, in minutes (0 = off)
+    int sleep_left;     // seconds until it ends
+    int sleep_fired;    // goes up when it ends (the music has faded out and paused)
+    int sleep_failed;   // goes up when the background player could not put the console to sleep (the app does it)
 } PlayerStatus;
 
 enum { REPEAT_OFF, REPEAT_ALL, REPEAT_ONE };
@@ -48,6 +52,9 @@ int playerQueueAdd(const Item *items, int count, bool next);
 int playerQueueItems(int section, int offset, Item *out, int max);
 void playerQueueJump(int section, int index);  // plays it (user queue: drops those before it)
 void playerQueueRemove(int section, int index);
+// Takes the track with this tag (Item.updated, a party guest's song) out of the user's queue, wherever
+// it has got to by now. false: it isn't waiting any more. Leaves the undo of the last remove alone.
+bool playerQueueRemoveTag(long long tag);
 void playerQueueMove(int section, int index, int dir);  // -1 up, 1 down
 void playerQueueClear(void);
 // Puts the queue back as it was before the last playerQueueRemove or playerQueueClear, if the
@@ -70,6 +77,11 @@ void playerSetGapless(bool on);
 void playerSetCrossfade(int seconds);
 // Volume levelling from TIDAL's ReplayGain: NORM_OFF, NORM_TRACK or NORM_ALBUM.
 void playerSetNormalise(int mode);
+// Autoqueue: when the list ends, the radio of its last track's artist carries on.
+void playerSetAutoqueue(bool on);
+// Sleep timer, from now (0 = off): the music fades out over the last 5 minutes, then pauses.
+void playerSetSleep(int seconds);
+void playerSleepFailed(void);  // the background player, when it can't put the console to sleep
 void playerToggle(void);
 void playerNext(void);
 void playerPrev(void);

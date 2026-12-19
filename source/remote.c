@@ -20,7 +20,9 @@
 #include <unistd.h>
 
 #include "harness.h"
+#include "outvol.h"
 #include "player.h"
+#include "qrcodegen.h"
 #include "sort.h"
 
 #define CMD_CAP 32
@@ -211,6 +213,7 @@ static int paramInt(const char *query, const char *name, int dflt)
 
 #define PARTY_FILE APP_DIR "/party.json"
 #define ADMINS 16
+#define BLOCKS 32
 #define TRIES 5  // wrong passwords from one device before it has to wait a minute
 static Mutex g_party_lock;
 static struct {
@@ -219,6 +222,8 @@ static struct {
     char admins[ADMINS][65];  // hashes of the cookies given out
     int next;
     PartyLimit lim[2];        // Add to queue, Play next
+    bool no_explicit;         // guests can't queue explicit songs
+    struct { long long id; u32 ip; char who[40], name[100]; } blocked[BLOCKS];  // id 0: free
 } g_party;
 static const PartyLimit LIM_DEFAULT[2] = {{false, 5, 30}, {false, 1, 30}};
 static bool limitOk(const PartyLimit *l) { return l->n >= 1 && l->n <= 99 && l->mins >= 1 && l->mins <= PARTY_MINS_MAX; }
@@ -274,6 +279,16 @@ static void partyLoad(void)
             snprintf(g_party.admins[i], sizeof g_party.admins[i], "%s", t ? t : "");
         }
         g_party.next = (int)(json_array_size(a) % ADMINS);
+        g_party.no_explicit = json_is_true(json_object_get(o, "no_explicit"));
+        a = json_object_get(o, "blocked");
+        for (size_t i = 0; i < json_array_size(a) && i < BLOCKS; i++) {
+            json_t *v = json_array_get(a, i);
+            const char *who = json_string_value(json_object_get(v, "who")), *name = json_string_value(json_object_get(v, "name"));
+            g_party.blocked[i].id = json_integer_value(json_object_get(v, "id"));
+            g_party.blocked[i].ip = (u32)json_integer_value(json_object_get(v, "ip"));
+            snprintf(g_party.blocked[i].who, sizeof g_party.blocked[i].who, "%s", who ? who : "");
+            snprintf(g_party.blocked[i].name, sizeof g_party.blocked[i].name, "%s", name ? name : "");
+        }
     }
     mutexUnlock(&g_party_lock);
     json_decref(o);
@@ -289,6 +304,13 @@ static bool partySave(void)  // (with g_party_lock held)
     for (int i = 0; i < 2; i++)
         json_array_append_new(a, json_pack("{s:b, s:i, s:i}", "on", g_party.lim[i].on, "n", g_party.lim[i].n, "mins", g_party.lim[i].mins));
     json_object_set_new(o, "limits", a);
+    json_object_set_new(o, "no_explicit", json_boolean(g_party.no_explicit));
+    a = json_array();
+    for (int i = 0; i < BLOCKS; i++)
+        if (g_party.blocked[i].id)
+            json_array_append_new(a, json_pack("{s:I, s:I, s:s, s:s}", "id", (json_int_t)g_party.blocked[i].id, "ip",
+                                               (json_int_t)g_party.blocked[i].ip, "who", g_party.blocked[i].who, "name", g_party.blocked[i].name));
+    json_object_set_new(o, "blocked", a);
     bool ok = json_dump_file(o, PARTY_FILE ".new", JSON_COMPACT) == 0;
     json_decref(o);
     if (!ok) return false;
@@ -303,7 +325,10 @@ void remotePartySet(bool on)
 {
     mutexLock(&g_party_lock);
     g_party.on = on;
-    if (!on) memset(g_party.admins, 0, sizeof g_party.admins), g_party.next = 0;
+    if (!on) {
+        memset(g_party.admins, 0, sizeof g_party.admins), g_party.next = 0;
+        memset(g_party.blocked, 0, sizeof g_party.blocked);
+    }
     if (!partySave()) LOG("remote: couldn't save party mode");
     mutexUnlock(&g_party_lock);
 }
@@ -357,7 +382,7 @@ static bool isAdmin(const Job *j)
 static bool guestMay(const Job *j)
 {
     static const char *open[] = {"/", "/index.html", "/favicon.ico", "/api/state", "/api/queue", "/api/artists",
-                                 "/api/party/login", "/api/party/logout", "/api/party/mine", "/api/party/name", "/api/x/info"};
+                                 "/api/party/login", "/api/party/logout", "/api/party/mine", "/api/party/name", "/api/party/remove", "/api/party/boost", "/api/x/info", "/api/qr"};
     for (size_t i = 0; i < sizeof open / sizeof open[0]; i++)
         if (!strcmp(j->path, open[i])) return true;
     // The app taking over from the plugin, on the console itself (bgplugin.c).
@@ -474,6 +499,8 @@ static json_t *itemJson(const Item *it)
     if (it->album[0]) json_object_set_new(o, "al", json_string(it->album));
     if (it->artist_id[0]) json_object_set_new(o, "aid", json_string(it->artist_id));
     if (it->album_id[0]) json_object_set_new(o, "alid", json_string(it->album_id));
+    if (it->kind == ITEM_TRACK) json_object_set_new(o, "o", json_integer(it->order));  // its place in a playlist
+    if (it->explicit_lyrics && it->kind == ITEM_TRACK) json_object_set_new(o, "x", json_true());
     if (it->duration) json_object_set_new(o, "d", json_integer(it->duration));
     if (it->released) json_object_set_new(o, "y", json_integer(it->released / 10000));
     if (it->added) json_object_set_new(o, "ad", json_integer(it->added));
@@ -506,12 +533,14 @@ static const char *stateName(PlayerState s)
 #define PICKS_FILE APP_DIR "/party-picks.json"
 #define PICKS_MAX 300
 #define PICK_KEEP (12 * 3600)  // seconds a song stays on the guest's page once it is over (Luke)
+#define BOOSTS 8
 enum { PICK_WAITING, PICK_PLAYING, PICK_PLAYED, PICK_SKIPPED, PICK_REMOVED };
 typedef struct {
     long long id, added, done;  // unix time
     u32 ip;
     char who[40], name[100];
     int next, state, missing;
+    long long boosts[BOOSTS];  // when they moved it up to play next: each uses one of their "next"s
     Item item;
 } Pick;
 static Mutex g_pick_lock;
@@ -534,6 +563,11 @@ static void picksSave(void)  // (with g_pick_lock held)
         json_object_set_new(o, "name", json_string(p->name));
         json_object_set_new(o, "next", json_integer(p->next));
         json_object_set_new(o, "state", json_integer(p->state));
+        if (p->boosts[0]) {
+            json_t *b = json_array();
+            for (int k = 0; k < BOOSTS && p->boosts[k]; k++) json_array_append_new(b, json_integer(p->boosts[k]));
+            json_object_set_new(o, "boosts", b);
+        }
         json_object_set_new(o, "track", json_string(p->item.id));
         json_object_set_new(o, "title", json_string(p->item.title));
         json_object_set_new(o, "artist", json_string(p->item.artist));
@@ -573,6 +607,8 @@ static void picksLoad(void)
             STR(p->item.album, "album"); STR(p->item.cover, "cover"); STR(p->item.album_id, "album_id"); STR(p->item.artist_id, "artist_id");
 #undef NUM
 #undef STR
+            json_t *b = json_object_get(o, "boosts");
+            for (size_t k = 0; k < BOOSTS && k < json_array_size(b); k++) p->boosts[k] = json_integer_value(json_array_get(b, k));
             p->item.kind = ITEM_TRACK, p->item.available = true;
             if (p->id) g_pick_count++;
         }
@@ -675,10 +711,15 @@ static void limitState(const Job *j, int which, int *left, int *wait)
     int used = 0;
     for (int i = 0; i < g_pick_count && used < PICKS_MAX; i++) {
         const Pick *p = &g_picks[i];
-        if (p->next != which || now - p->added >= win || (!pickIsFrom(p, j) && p->ip != j->ip)) continue;
-        int k = used++;
-        for (; k > 0 && t[k - 1] > p->added; k--) t[k] = t[k - 1];
-        t[k] = p->added;  // oldest first
+        if (!pickIsFrom(p, j) && p->ip != j->ip) continue;
+        // when it was queued, and (as a "next") each time it was boosted
+        for (int b = -1; b < (which ? BOOSTS : 0) && used < PICKS_MAX; b++) {
+            long long at = b >= 0 ? p->boosts[b] : p->next == which ? p->added : 0;
+            if (!at || now - at >= win) continue;
+            int k = used++;
+            for (; k > 0 && t[k - 1] > at; k--) t[k] = t[k - 1];
+            t[k] = at;  // oldest first
+        }
     }
     *left = used < l.n ? l.n - used : 0;
     if (!used) return;
@@ -791,6 +832,7 @@ static void handleMine(const Job *j)
         const Pick *p = &g_picks[i];
         if (!pickIsFrom(p, j)) continue;
         json_t *v = itemJson(&p->item);
+        json_object_set_new(v, "pid", json_integer(p->id));
         json_object_set_new(v, "state", json_string(names[p->state >= 0 && p->state <= PICK_REMOVED ? p->state : PICK_REMOVED]));
         for (int k = 0; p->state == PICK_WAITING && k < nt; k++)
             if (t[k].id == p->id) {
@@ -807,6 +849,200 @@ static void handleMine(const Job *j)
     json_object_set_new(o, "items", a);
     json_object_set_new(o, "running", json_boolean(ps.state == PLAYER_PLAYING || ps.state == PLAYER_LOADING));
     replyJson(j->fd, o);
+}
+
+static long long paramLong(const char *query, const char *name)
+{
+    char v[32];
+    return param(query, name, v, sizeof v) ? strtoll(v, NULL, 10) : 0;
+}
+
+// Has an admin blocked this guest? By browser and by address, as the limits go.
+static bool isBlocked(const Job *j)
+{
+    bool yes = false;
+    mutexLock(&g_party_lock);
+    for (int i = 0; i < BLOCKS; i++)
+        if (g_party.blocked[i].id)
+            yes |= g_party.blocked[i].ip == j->ip || (j->guest[0] && !strcmp(g_party.blocked[i].who, j->guest));
+    mutexUnlock(&g_party_lock);
+    return yes;
+}
+
+// A guest takes back a song of their own that hasn't played yet. It no longer counts towards their limit.
+static void handlePartyRemove(const Job *j)
+{
+    if (strcmp(j->method, "POST")) return replyOk(j->fd, "Use POST");
+    long long id = paramLong(j->query, "id");
+    bool mine = false;
+    mutexLock(&g_pick_lock);
+    for (int i = 0; i < g_pick_count; i++)
+        if (g_picks[i].id == id) mine = pickIsFrom(&g_picks[i], j) && g_picks[i].state == PICK_WAITING;
+    mutexUnlock(&g_pick_lock);
+    if (!id || !mine || !playerQueueRemoveTag(id)) return replyOk(j->fd, "That song isn't waiting in the queue any more");
+    pickDrop(id);
+    LOG("remote: a guest took their song out of the queue");
+    replyOk(j->fd, NULL);
+}
+
+// A guest moves a waiting song of their own up to play next, for one of their "next"s (Luke, 19 Dec).
+static void handlePartyBoost(const Job *j)
+{
+    if (strcmp(j->method, "POST")) return replyOk(j->fd, "Use POST");
+    long long id = paramLong(j->query, "id"), now = time(NULL);
+    const char *err = isBlocked(j) ? "The host has stopped you adding songs" : "That song isn't waiting in the queue any more";
+    char track[sizeof((Item *)0)->id] = "";
+    int left = 0, wait, slot = -1, nt = 0, at = -1;
+    QTag *t = isBlocked(j) ? NULL : queueTags(&nt);
+    for (int k = 0; k < nt && at < 0; k++)
+        if (id && t[k].id == id) at = k;
+    free(t);
+    // Taken first and given back if the move fails: two taps at once can't both use the last one.
+    mutexLock(&g_pick_lock);
+    for (int i = 0; at >= 0 && i < g_pick_count; i++) {
+        Pick *p = &g_picks[i];
+        if (p->id != id || p->state != PICK_WAITING || !pickIsFrom(p, j)) continue;
+        limitState(j, 1, &left, &wait);
+        for (slot = 0; slot < BOOSTS && p->boosts[slot]; slot++) {}
+        err = !at ? "That song is already next" : !left ? "You have no boosts left for now" : left > 0 && slot == BOOSTS ? "That song can't be boosted again" : NULL;
+        if (!err) {
+            snprintf(track, sizeof track, "%s", p->item.id);
+            if (left > 0) p->boosts[slot] = now;
+        }
+        break;
+    }
+    mutexUnlock(&g_pick_lock);
+    if (!err) {
+        bool ok = playerQueueNext(QUEUE_USER, at, track);
+        mutexLock(&g_pick_lock);
+        for (int i = 0; i < g_pick_count; i++)
+            if (g_picks[i].id == id && !ok && left > 0) g_picks[i].boosts[slot] = 0;
+        if (ok) picksSave();
+        mutexUnlock(&g_pick_lock);
+        if (!ok) err = "The queue just changed. Try again";
+        else LOG("remote: a guest boosted their song to play next");
+    }
+    json_t *o = json_object();
+    json_object_set_new(o, "ok", json_boolean(!err));
+    if (err) json_object_set_new(o, "error", json_string(err));
+    json_object_set_new(o, "limits", limitsJson(j, true));
+    replyJson(j->fd, o);
+}
+
+static bool samePerson(const Pick *a, const Pick *b) { return a->who[0] || b->who[0] ? !strcmp(a->who, b->who) : a->ip == b->ip; }
+
+// Everyone who has queued a song, by their newest one (its id stands for them: the cookies stay here).
+static void handlePartyGuests(const Job *j)
+{
+    json_t *o = json_object(), *a = json_array(), *b = json_array();
+    mutexLock(&g_pick_lock);
+    for (int i = g_pick_count - 1; i >= 0; i--) {
+        const Pick *p = &g_picks[i];
+        bool seen = false;
+        for (int k = i + 1; k < g_pick_count && !seen; k++) seen = samePerson(p, &g_picks[k]);
+        if (seen) continue;
+        int songs = 0, waiting = 0;
+        for (int k = 0; k <= i; k++)
+            if (samePerson(p, &g_picks[k])) songs++, waiting += g_picks[k].state == PICK_WAITING;
+        bool blocked = false;
+        mutexLock(&g_party_lock);
+        for (int k = 0; k < BLOCKS; k++)
+            if (g_party.blocked[k].id) blocked |= g_party.blocked[k].ip == p->ip || (p->who[0] && !strcmp(g_party.blocked[k].who, p->who));
+        mutexUnlock(&g_party_lock);
+        if (!blocked) json_array_append_new(a, json_pack("{s:I, s:s, s:i, s:i}", "p", (json_int_t)p->id, "name", p->name, "songs", songs, "waiting", waiting));
+    }
+    mutexUnlock(&g_pick_lock);
+    mutexLock(&g_party_lock);
+    for (int i = 0; i < BLOCKS; i++)
+        if (g_party.blocked[i].id) json_array_append_new(b, json_pack("{s:I, s:s}", "id", (json_int_t)g_party.blocked[i].id, "name", g_party.blocked[i].name));
+    json_object_set_new(o, "no_explicit", json_boolean(g_party.no_explicit));
+    mutexUnlock(&g_party_lock);
+    json_object_set_new(o, "guests", a);
+    json_object_set_new(o, "blocked", b);
+    replyJson(j->fd, o);
+}
+
+static void handlePartyBlock(const Job *j)
+{
+    if (strcmp(j->method, "POST")) return replyOk(j->fd, "Use POST");
+    if (!remotePartyOn()) return replyOk(j->fd, "Party mode is off");
+    long long id = paramLong(j->query, "p");
+    Pick who = {0};
+    static long long drop[PICKS_MAX];  // (only the server thread comes here)
+    int nd = 0;
+    mutexLock(&g_pick_lock);
+    for (int i = 0; i < g_pick_count; i++)
+        if (g_picks[i].id == id) who = g_picks[i];
+    for (int i = 0; who.id && i < g_pick_count; i++)
+        if (samePerson(&who, &g_picks[i]) && g_picks[i].state == PICK_WAITING) drop[nd++] = g_picks[i].id;
+    mutexUnlock(&g_pick_lock);
+    if (!who.id) return replyOk(j->fd, "That guest's songs are gone: open the list again");
+    bool ok = false, saved = false;
+    mutexLock(&g_party_lock);
+    for (int i = 0; i < BLOCKS && !ok; i++)
+        if (!g_party.blocked[i].id) {
+            g_party.blocked[i].id = who.id, g_party.blocked[i].ip = who.ip;
+            snprintf(g_party.blocked[i].who, sizeof g_party.blocked[i].who, "%s", who.who);
+            snprintf(g_party.blocked[i].name, sizeof g_party.blocked[i].name, "%s", who.name);
+            ok = true;
+        }
+    if (ok) saved = partySave();
+    mutexUnlock(&g_party_lock);
+    if (!ok) return replyOk(j->fd, "Too many guests are blocked");
+    if (!saved) LOG("remote: couldn't save the blocked guests");
+    int gone = 0;
+    if (paramInt(j->query, "drop", 0))
+        for (int i = 0; i < nd; i++) gone += playerQueueRemoveTag(drop[i]);  // (picksWatch marks them removed)
+    LOG("remote: a guest is blocked, %d of their songs taken out", gone);
+    replyOk(j->fd, NULL);
+}
+
+static void handlePartyUnblock(const Job *j)
+{
+    if (strcmp(j->method, "POST")) return replyOk(j->fd, "Use POST");
+    long long id = paramLong(j->query, "id");
+    mutexLock(&g_party_lock);
+    for (int i = 0; i < BLOCKS; i++)
+        if (id && g_party.blocked[i].id == id) memset(&g_party.blocked[i], 0, sizeof g_party.blocked[i]);
+    if (!partySave()) LOG("remote: couldn't save the blocked guests");
+    mutexUnlock(&g_party_lock);
+    replyOk(j->fd, NULL);
+}
+
+static void handlePartyExplicit(const Job *j)
+{
+    if (strcmp(j->method, "POST")) return replyOk(j->fd, "Use POST");
+    mutexLock(&g_party_lock);
+    g_party.no_explicit = paramInt(j->query, "block", 0) != 0;
+    if (!partySave()) LOG("remote: couldn't save the explicit setting");
+    mutexUnlock(&g_party_lock);
+    LOG("remote: explicit songs %s for guests", g_party.no_explicit ? "blocked" : "allowed");
+    replyOk(j->fd, NULL);
+}
+
+// Added up again only when the queue changes.
+int remoteQueueSeconds(void)
+{
+    enum { STEP = 32 };
+    static Mutex lock;
+    static Item buf[STEP];
+    static unsigned seen;
+    static bool have;
+    static int secs;
+    unsigned h = playerQueueHash();
+    mutexLock(&lock);
+    if (!have || h != seen) {
+        have = true, seen = h, secs = 0;
+        for (int sec = 0; sec < 2; sec++)
+            for (int off = 0;; off += STEP) {
+                int total = playerQueueItems(sec, off, buf, STEP);
+                for (int i = 0; i < STEP && off + i < total; i++) secs += buf[i].duration;
+                if (off + STEP >= total) break;
+            }
+    }
+    int s = secs;
+    mutexUnlock(&lock);
+    return s;
 }
 
 static void handlePartyLimits(const Job *j)
@@ -849,7 +1085,7 @@ static void handleState(const Job *j, bool guest)
     json_object_set_new(o, "format", json_string(ps.format));
     json_object_set_new(o, "codec", json_string(ps.codec));
     json_object_set_new(o, "context", json_string(ps.context));
-    json_object_set_new(o, "queued", json_integer(ps.queue_count));
+    if (!guest) json_object_set_new(o, "queued", json_integer(ps.queue_count));
     json_object_set_new(o, "qv", json_integer(playerQueueHash() + g_pick_names));  // the queue changed: the page gets it again
     if (ps.state == PLAYER_ERROR) json_object_set_new(o, "error", json_string(ps.error));
     mutexLock(&g_lock);
@@ -859,7 +1095,20 @@ static void handleState(const Job *j, bool guest)
     json_object_set_new(o, "vis_shuf_min", json_integer(g_ui.vis_shuf_min));
     json_object_set_new(o, "autoqueue", json_boolean(g_ui.autoqueue));
     json_object_set_new(o, "headless", json_boolean(g_ui.headless));
+    if (!guest) {
+        json_t *eq = json_pack("{s:b, s:i, s:s}", "on", g_ui.eq_on, "preset", g_ui.eq_preset, "out", g_ui.eq_out ? g_ui.eq_out : "");
+        json_t *en = json_array();
+        for (int i = 0; i < g_ui.eq_count && i < REMOTE_EQ_MAX; i++) json_array_append_new(en, json_string(g_ui.eq_names[i]));
+        json_object_set_new(eq, "names", en);
+        json_object_set_new(o, "eq", eq);
+    }
     mutexUnlock(&g_lock);
+    if (!guest) {
+        json_object_set_new(o, "sleep", json_integer(ps.sleep_left));  // seconds to go, 0: off
+        json_object_set_new(o, "sleep_min", json_integer(ps.sleep_min));
+        int vol, vmax;  // only where the console's volume can be set from here (not the TV's)
+        if (outvolGet(&vol, &vmax)) json_object_set_new(o, "vol", json_pack("{s:i, s:i}", "v", vol, "max", vmax));
+    }
     json_t *names = json_array();
     for (int i = 0; i < g_vis_count; i++) json_array_append_new(names, json_string(g_vis_names[i]));
     json_object_set_new(o, "vis_names", names);
@@ -871,7 +1120,11 @@ static void handleState(const Job *j, bool guest)
     bool admin = remotePartyOn() && isAdmin(j);
     json_object_set_new(o, "admin", json_boolean(admin));  // (guest too: an admin in the guest view)
     json_object_set_new(o, "party_pw", json_boolean(remotePartyHasPassword()));
-    if (remotePartyOn()) json_object_set_new(o, "limits", limitsJson(j, guest));
+    if (remotePartyOn()) {
+        json_object_set_new(o, "limits", limitsJson(j, guest));
+        json_object_set_new(o, "no_explicit", json_boolean(g_party.no_explicit));
+        if (guest) json_object_set_new(o, "blocked", json_boolean(isBlocked(j)));
+    }
     if (guest) dropFavs(o);
     char more[160] = "";
     if (admin) adminCookie(j->admin, more, sizeof more);  // (isAdmin has checked it)
@@ -882,8 +1135,21 @@ static void handleState(const Job *j, bool guest)
     json_decref(o);
 }
 
-static void handleQueue(int fd, bool guest)
+// Did this guest queue it?
+static bool ownPick(const Job *j, const Item *it)
 {
+    bool mine = false;
+    if (!it->updated) return false;
+    mutexLock(&g_pick_lock);
+    for (int i = 0; i < g_pick_count && !mine; i++) mine = g_picks[i].id == it->updated && pickIsFrom(&g_picks[i], j);
+    mutexUnlock(&g_pick_lock);
+    return mine;
+}
+
+// A guest only gets their own songs, not what else is queued or the list playing (Luke, 19 Dec).
+static void handleQueue(const Job *j, bool guest)
+{
+    int fd = j->fd;
     json_t *o = json_object();
     Item *buf = malloc(sizeof(Item) * 200);
     for (int sec = 0; sec < 2 && buf; sec++) {
@@ -891,6 +1157,7 @@ static void handleQueue(int fd, bool guest)
         int n = total < 200 ? total : 200;
         json_t *a = json_array();
         for (int i = 0; i < n; i++) {
+            if (guest && !ownPick(j, &buf[i])) continue;
             buf[i].kind = ITEM_TRACK;
             json_t *v = itemJson(&buf[i]);
             char by[100];
@@ -898,7 +1165,8 @@ static void handleQueue(int fd, bool guest)
             json_array_append_new(a, v);
         }
         json_object_set_new(o, sec == QUEUE_USER ? "user" : "next", a);
-        json_object_set_new(o, sec == QUEUE_USER ? "user_total" : "next_total", json_integer(total));
+        json_object_set_new(o, sec == QUEUE_USER ? "user_total" : "next_total",
+                            json_integer(guest ? (int)json_array_size(a) : total));
     }
     free(buf);
     PlayerStatus ps;
@@ -911,7 +1179,10 @@ static void handleQueue(int fd, bool guest)
         if (!guest && remoteQueuedBy(&t, by, sizeof by)) json_object_set_new(v, "by", json_string(by));
         json_object_set_new(o, "now", v);
     }
-    json_object_set_new(o, "context", json_string(ps.context));
+    if (!guest) {
+        json_object_set_new(o, "context", json_string(ps.context));
+        json_object_set_new(o, "after", json_integer(remoteQueueSeconds()));
+    }
     if (guest) dropFavs(o);
     replyJson(fd, o);
 }
@@ -1049,6 +1320,30 @@ static void applySort(ItemList *l, const char *query)
     sortItems(l->items, l->count, (SortKey)key, paramInt(query, "rev", 0) != 0);
 }
 
+static bool hasWord(const char *hay, const char *word, size_t n)
+{
+    for (; *hay; hay++)
+        if (!strncasecmp(hay, word, n)) return true;
+    return false;
+}
+
+// find= leaves only the rows with it in their title, artist or album, as Find does in the app. Before
+// playing or adding too, so item i is the one the phone shows there.
+static void applyFind(ItemList *l, const char *query)
+{
+    char w[100];
+    if (!param(query, "find", w, sizeof w) || !w[0]) return;
+    size_t wl = strlen(w);
+    int n = 0;
+    for (int i = 0; i < l->count; i++) {
+        const Item *it = &l->items[i];
+        if (it->kind == ITEM_HEADER || !(hasWord(it->title, w, wl) || hasWord(it->artist, w, wl) || hasWord(it->album, w, wl))) continue;
+        if (n != i) l->items[n] = *it;
+        n++;
+    }
+    l->count = l->total = n;
+}
+
 static void handleList(int fd, const char *query, bool guest)
 {
     char key[300], name[160];
@@ -1059,6 +1354,7 @@ static void handleList(int fd, const char *query, bool guest)
     ItemList l;
     bool ok = getList(key, &l, paramInt(query, "fresh", 0) != 0);
     applySort(&l, query);
+    applyFind(&l, query);
     int off = paramInt(query, "off", 0), n = paramInt(query, "n", 200);
     if (off < 0) off = 0;
     if (n <= 0 || n > PAGE_MAX) n = PAGE_MAX;
@@ -1108,6 +1404,155 @@ static bool tracksOf(const Item *it, ItemList *out)
     return getList(key, out, false);
 }
 
+// Why a guest can't queue this track: it is playing, or in the queue already. NULL: they can.
+static const char *queuedAlready(const char *id)
+{
+    enum { STEP = 32 };
+    PlayerStatus ps;
+    playerStatus(&ps);
+    if (!strcmp(ps.track.id, id) && !(ps.ended && ps.state == PLAYER_STOPPED)) return "That song is playing now";
+    int total = playerQueueItems(QUEUE_USER, 0, NULL, 0), n = 0;
+    Item *buf = total > 0 ? malloc(sizeof *buf * STEP) : NULL;
+    bool found = false;
+    while (buf && n < total && !found) {
+        int now = playerQueueItems(QUEUE_USER, n, buf, STEP), got = now - n < STEP ? now - n : STEP;
+        if (got <= 0) break;
+        for (int i = 0; i < got && !found; i++) found = !strcmp(buf[i].id, id);
+        n += got;
+    }
+    free(buf);
+    return found ? "That song is already in the queue" : NULL;
+}
+
+// The cached copy of a list is out of date (it was changed from here).
+static void cacheDrop(const char *key)
+{
+    mutexLock(&g_cache_lock);
+    for (int i = 0; i < CACHE_CAP; i++)
+        if (!strcmp(g_cache[i].key, key)) g_cache[i].at = 0, g_cache[i].key[0] = 0;
+    mutexUnlock(&g_cache_lock);
+}
+
+// The user's own playlists, to add to.
+static void handleMyPlaylists(int fd)
+{
+    ItemList l = {0};
+    bool ok = tidalMyPlaylists(&l);
+    json_t *o = json_object(), *a = json_array();
+    for (int i = 0; i < l.count; i++) json_array_append_new(a, itemJson(&l.items[i]));
+    json_object_set_new(o, "items", a);
+    if (!ok) json_object_set_new(o, "error", json_string(l.error[0] ? l.error : "Couldn't load your playlists"));
+    itemListFree(&l);
+    replyJson(fd, o);
+}
+
+// The page's address as a QR code (an SVG picture), to show others in the room (Luke, 18 Dec).
+static void handleQr(int fd)
+{
+    static uint8_t qr[qrcodegen_BUFFER_LEN_FOR_VERSION(10)], tmp[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
+    static Mutex lock;
+    static char svg[24000];
+    mutexLock(&lock);
+    size_t n = 0;
+    if (g_url[0] && qrcodegen_encodeText(g_url, tmp, qr, qrcodegen_Ecc_MEDIUM, 1, 10, qrcodegen_Mask_AUTO, true)) {
+        int size = qrcodegen_getSize(qr), q = 4;
+        n = (size_t)snprintf(svg, sizeof svg, "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 %d %d\" shape-rendering=\"crispEdges\">"
+                             "<rect width=\"100%%\" height=\"100%%\" fill=\"#fff\"/><path fill=\"#000\" d=\"", size + 2 * q, size + 2 * q);
+        for (int y = 0; y < size; y++)
+            for (int x = 0; x < size; x++) {
+                if (!qrcodegen_getModule(qr, x, y)) continue;
+                int run = 1;
+                while (x + run < size && qrcodegen_getModule(qr, x + run, y)) run++;
+                if (n + 40 < sizeof svg) n += (size_t)snprintf(svg + n, sizeof svg - n, "M%d %dh%dv1h-%dz", x + q, y + q, run, run);
+                x += run - 1;
+            }
+        if (n + 16 < sizeof svg) n += (size_t)snprintf(svg + n, sizeof svg - n, "\"/></svg>");
+        else n = 0;
+    }
+    if (n) replyWith(fd, 200, "image/svg+xml", "Cache-Control: no-store\r\n", svg, n);
+    else replyWith(fd, 404, "text/plain", "", "no address", 10);
+    mutexUnlock(&lock);
+}
+
+// Adds a track (or the tracks of an album, playlist or mix) to one of the user's playlists,
+// or to a new one: k=, id=, and pl= (its uuid) or name= (a new playlist).
+static void handlePlAdd(const Job *j)
+{
+    if (strcmp(j->method, "POST")) return replyOk(j->fd, "Use POST");
+    char k[16], id[64], pl[64], name[160], err[256] = "";
+    param(j->query, "k", k, sizeof k);
+    param(j->query, "id", id, sizeof id);
+    param(j->query, "pl", pl, sizeof pl);
+    param(j->query, "name", name, sizeof name);
+    int kind = kindByName(k);
+    if (!id[0] || (!pl[0] && !name[0]) || kind < 0 || kind == ITEM_ARTIST) return replyOk(j->fd, "Can't add that to a playlist");
+    char *ids = NULL;
+    int count = 1;
+    if (kind == ITEM_TRACK) ids = strdup(id);
+    else {
+        ItemList t = {0};
+        Item it = {0};
+        it.kind = (ItemKind)kind;
+        snprintf(it.id, sizeof it.id, "%s", id);
+        tracksOf(&it, &t);
+        ids = calloc((size_t)t.count * 24 + 1, 1);
+        char *o = ids;
+        count = 0;
+        for (int i = 0; ids && i < t.count; i++)
+            if (t.items[i].kind == ITEM_TRACK) o += sprintf(o, "%s%.20s", count++ ? "," : "", t.items[i].id);
+        free(t.items);
+    }
+    if (!ids || !ids[0]) {
+        free(ids);
+        return replyOk(j->fd, "Couldn't load its tracks");
+    }
+    bool ok = true;
+    if (!pl[0]) ok = tidalPlaylistCreate(name, pl, sizeof pl, err, sizeof err);
+    if (ok) ok = tidalPlaylistAdd(pl, ids, err, sizeof err);
+    free(ids);
+    LOG("remote: add to playlist: %d track%s %s %s", count, count == 1 ? "" : "s", ok ? "ok" : "failed:", ok ? "" : err);
+    if (ok) {
+        char key[100];
+        snprintf(key, sizeof key, "playlist|%s", pl);
+        cacheDrop(key);
+        cacheDrop("playlists");
+    }
+    json_t *o = json_object();
+    json_object_set_new(o, "ok", json_boolean(ok));
+    json_object_set_new(o, "count", json_integer(count));
+    if (!ok) json_object_set_new(o, "error", json_string(err[0] ? err : "Couldn't add it"));
+    replyJson(j->fd, o);
+}
+
+// Changes one of the user's own playlists (tidal.c checks the track is still where the page saw it;
+// TIDAL refuses anyone else's).
+static void handlePlEdit(const Job *j)
+{
+    if (strcmp(j->method, "POST")) return replyOk(j->fd, "Use POST");
+    char op[16], pl[64], id[32], name[192], err[256] = "", key[100];
+    param(j->query, "op", op, sizeof op);
+    param(j->query, "pl", pl, sizeof pl);
+    param(j->query, "id", id, sizeof id);
+    param(j->query, "name", name, sizeof name);
+    int pos = paramInt(j->query, "pos", -1), to = paramInt(j->query, "to", -1), at = paramInt(j->query, "at", -1);
+    bool ok = false, track = id[0] && strspn(id, "0123456789") == strlen(id);
+    if (!pl[0] || strspn(pl, "0123456789abcdefABCDEF-") != strlen(pl)) return replyOk(j->fd, "no playlist");
+    if (!strcmp(op, "remove") && track && pos >= 0) ok = tidalPlaylistRemove(pl, pos, id, &at, err, sizeof err);
+    else if (!strcmp(op, "insert") && track && at >= 0) ok = tidalPlaylistInsert(pl, id, at, err, sizeof err);
+    else if (!strcmp(op, "move") && track && pos >= 0 && to >= 0 && to != pos) ok = tidalPlaylistMove(pl, pos, id, to - pos, err, sizeof err);
+    else if (!strcmp(op, "rename") && name[0]) ok = tidalPlaylistRename(pl, name, NULL, err, sizeof err);
+    else return replyOk(j->fd, "unknown change");
+    snprintf(key, sizeof key, "playlist|%s", pl);
+    cacheDrop(key);
+    cacheDrop("playlists");
+    LOG("remote: playlist %s %s %s", op, ok ? "ok" : "failed:", ok ? "" : err);
+    json_t *o = json_object();
+    json_object_set_new(o, "ok", json_boolean(ok));
+    if (ok && !strcmp(op, "remove")) json_object_set_new(o, "at", json_integer(at));
+    if (!ok) json_object_set_new(o, "error", json_string(err[0] ? err : "Couldn't change it"));
+    replyJson(j->fd, o);
+}
+
 static void handlePlay(const Job *j, bool add, bool guest)
 {
     int fd = j->fd;
@@ -1120,6 +1565,7 @@ static void handlePlay(const Job *j, bool add, bool guest)
     ItemList l;
     getList(key, &l, false);
     applySort(&l, query);  // the same order the phone shows, so item i is the one tapped
+    applyFind(&l, query);
     int i = paramInt(query, "i", -1);
     if (i >= l.count) {
         free(l.items);
@@ -1134,6 +1580,16 @@ static void handlePlay(const Job *j, bool add, bool guest)
     if (guest && !l.items[i].available) {
         free(l.items);
         replyOk(fd, "This track isn't available to stream");
+        return;
+    }
+    if (guest && isBlocked(j)) {
+        free(l.items);
+        replyOk(fd, "The host has stopped you adding songs");
+        return;
+    }
+    if (guest && g_party.no_explicit && l.items[i].explicit_lyrics) {
+        free(l.items);
+        replyOk(fd, "The host has turned explicit songs off");
         return;
     }
     RemoteCmd c = {0};
@@ -1180,6 +1636,17 @@ static void handlePlay(const Job *j, bool add, bool guest)
     for (int k = 0; k < c.count; k++)
         if (c.items[k].kind == ITEM_TRACK) c.items[k].updated = 0;  // (a guest's tag from an earlier play)
     if (guest) {
+        // Not a song that is playing or already waiting in the queue (Luke, 18 Dec).
+        const char *dup = queuedAlready(c.items[0].id);
+        if (dup) {
+            free(c.items);
+            json_t *o = json_object();
+            json_object_set_new(o, "ok", json_false());
+            json_object_set_new(o, "error", json_string(dup));
+            json_object_set_new(o, "limits", limitsJson(j, true));
+            replyJson(fd, o);
+            return;
+        }
         int got = pickAdd(j, c.a, &c.items[0]);
         long long id = c.items[0].updated;
         bool ok = got > 0 && post(&c);
@@ -1187,7 +1654,7 @@ static void handlePlay(const Job *j, bool add, bool guest)
         if (got <= 0) free(c.items);
         json_t *o = json_object();
         json_object_set_new(o, "ok", json_boolean(ok));
-        if (!ok) json_object_set_new(o, "error", json_string(got > 0 ? "Busy, try again" : got < 0 ? "The party queue is full" : "You've used up your songs for now"));
+        if (!ok) json_object_set_new(o, "error", json_string(got > 0 ? "Busy, try again" : got < 0 ? "The party queue is full" : "You can't add another song yet"));
         if (!got) json_object_set_new(o, "out", json_true());
         json_object_set_new(o, "limits", limitsJson(j, true));
         replyJson(fd, o);
@@ -1234,7 +1701,22 @@ static void handleCmd(int fd, const char *query)
         {"shuffle", RC_SHUFFLE},    {"repeat", RC_REPEAT},   {"like", RC_LIKE},         {"likeitem", RC_LIKE_ITEM},
         {"view", RC_VIEW},          {"vis", RC_VIS_STYLE},   {"vislyrics", RC_VIS_LYRICS}, {"visshufmin", RC_VIS_SHUF_MIN}, {"qjump", RC_Q_JUMP},
         {"qremove", RC_Q_REMOVE},   {"qmove", RC_Q_MOVE},    {"qnext", RC_Q_NEXT},      {"qclear", RC_Q_CLEAR},
+        {"eq", RC_EQ},
     };
+    // These need nothing from the main loop: done here.
+    if (!strcmp(op, "qundo")) return replyOk(fd, playerQueueUndo() ? NULL : "Can't undo: the track has changed");
+    if (!strcmp(op, "volume")) return replyOk(fd, c.a >= 0 && outvolSet(c.a) ? NULL : "The volume can't be changed from here");
+    if (!strcmp(op, "sleep")) {
+        if (c.a < 0 || c.a > 720) return replyOk(fd, "Use up to 12 hours");
+        int secs = c.a * 60;
+        FILE *dev = fopen(APP_DIR "/dev-sleep-secs", "r");  // development: a short timer, in seconds
+        if (dev) {
+            if (c.a && fscanf(dev, "%d", &secs) != 1) secs = c.a * 60;
+            fclose(dev);
+        }
+        playerSetSleep(secs);
+        return replyOk(fd, NULL);
+    }
     int found = -1;
     for (size_t i = 0; i < sizeof ops / sizeof ops[0]; i++)
         if (!strcmp(op, ops[i].name)) found = (int)i;
@@ -1260,6 +1742,11 @@ static void handleCmd(int fd, const char *query)
         c.a = paramInt(query, "s", 0) ? QUEUE_CONTEXT : QUEUE_USER;
         param(query, "id", c.item.id, sizeof c.item.id);
         break;
+    case RC_EQ:
+        c.a = paramInt(query, "p", -1);
+        c.b = paramInt(query, "on", 1) != 0;
+        if (c.a >= REMOTE_EQ_MAX) return replyOk(fd, "unknown preset");
+        break;
     case RC_LIKE_ITEM: {
         param(query, "k", v, sizeof v);
         int k = kindByName(v);
@@ -1283,7 +1770,8 @@ static void handleCmd(int fd, const char *query)
 static bool slowPath(const char *path)
 {
     return !strcmp(path, "/api/list") || !strcmp(path, "/api/play") || !strcmp(path, "/api/add") ||
-           !strcmp(path, "/api/radio") || !strcmp(path, "/api/artists") || (g_route && !strncmp(path, "/api/x/", 7));
+           !strcmp(path, "/api/radio") || !strcmp(path, "/api/artists") || !strcmp(path, "/api/myplaylists") ||
+           !strcmp(path, "/api/pladd") || !strcmp(path, "/api/pledit") || (g_route && !strncmp(path, "/api/x/", 7));
 }
 
 // Every artist of a track or album, for "Go to artist": k=track|album&id=
@@ -1338,7 +1826,7 @@ static void serve(const Job *j)
     } else if (!strcmp(path, "/api/state")) {
         handleState(j, guest);
     } else if (!strcmp(path, "/api/queue")) {
-        handleQueue(fd, guest);
+        handleQueue(j, guest);
     } else if (!strcmp(path, "/api/cmd")) {
         handleCmd(fd, query);
     } else if (!strcmp(path, "/api/list")) {
@@ -1361,6 +1849,26 @@ static void serve(const Job *j)
         handlePartyLimits(j);
     } else if (!strcmp(path, "/api/artists")) {
         handleArtists(fd, query);
+    } else if (!strcmp(path, "/api/myplaylists")) {
+        handleMyPlaylists(fd);
+    } else if (!strcmp(path, "/api/qr")) {
+        handleQr(fd);
+    } else if (!strcmp(path, "/api/party/remove")) {
+        handlePartyRemove(j);
+    } else if (!strcmp(path, "/api/party/boost")) {
+        handlePartyBoost(j);
+    } else if (!strcmp(path, "/api/party/guests")) {
+        handlePartyGuests(j);
+    } else if (!strcmp(path, "/api/party/block")) {
+        handlePartyBlock(j);
+    } else if (!strcmp(path, "/api/party/unblock")) {
+        handlePartyUnblock(j);
+    } else if (!strcmp(path, "/api/party/explicit")) {
+        handlePartyExplicit(j);
+    } else if (!strcmp(path, "/api/pledit")) {
+        handlePlEdit(j);
+    } else if (!strcmp(path, "/api/pladd")) {
+        handlePlAdd(j);
     } else if (g_route && !strncmp(path, "/api/x/", 7)) {
         json_t *o = g_route(method, path, query);
         if (o) replyJson(fd, o);

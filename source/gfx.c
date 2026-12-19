@@ -1,4 +1,5 @@
 #include "gfx.h"
+#include "gfx_px.h"
 
 #include <switch.h>
 #include <arm_neon.h>
@@ -26,6 +27,12 @@ typedef struct {
     bool ok;
 } Font;
 static Font g_fonts[2];
+// A typeface chosen in Settings (gfxSetFont), drawn in place of the built-in one. It is scaled so
+// its capitals are as tall as the built-in font's, and sits on the same baseline, so no layout
+// changes; a character it lacks comes from the built-in font.
+static Font g_alt[2];
+static float g_alt_per_px[2];  // its scale for one pixel of text size
+static bool g_alt_on;
 
 // Glyph cache: (font, real px, codepoint) -> alpha bitmap.
 typedef struct {
@@ -46,7 +53,67 @@ static bool g_low;                                    // drawing at 1080p for no
 
 // Frame timing, logged now and then so a slow resolution shows up in the console.
 static u64 g_t_last, g_t_sum, g_t_present, g_t_wait;
-static int g_t_frames;
+static int g_t_frames, g_t_late;  // (late: frames that missed 60 fps)
+
+// ---------------------------------------------------------------- profiling (make DEFINES=-DGFX_PROF)
+// Exclusive time spent in each kind of drawing, averaged over a second, with the slowest frame,
+// kept apart for frames that had a load-in animation in them.
+#ifdef GFX_PROF
+enum { PF_OTHER, PF_FILL, PF_ROUND, PF_AA, PF_TEXT, PF_IMAGE, PF_ANIM, PF_FADE, PF_PAGE, PF_N };
+static const char *const PF_NAMES[PF_N] = {"other", "fill", "round", "aa", "text", "image", "anim", "fade", "page"};
+static u64 g_pr[PF_N], g_pr_at;
+static int g_pr_cur, g_pr_anims, g_pr_jobs, g_pr_k[5];
+static inline int pfEnter(int id)
+{
+    u64 t = armGetSystemTick();
+    g_pr[g_pr_cur] += t - g_pr_at, g_pr_at = t;
+    int old = g_pr_cur;
+    g_pr_cur = id;
+    return old;
+}
+static inline void pfLeave(int *old) { pfEnter(*old); }
+#define PROF(id) __attribute__((cleanup(pfLeave), unused)) int pf_old = pfEnter(id)
+static void pfFrame(u64 frame_ticks)
+{
+    static struct { u64 sum[PF_N], max[PF_N], total, worst; int n, anims; } w[2];
+    static u64 since;
+    pfEnter(PF_OTHER);
+    int k = g_pr_anims > 0;
+    u64 tot = 0;
+    for (int i = 0; i < PF_N; i++) w[k].sum[i] += g_pr[i], tot += g_pr[i];
+    w[k].total += frame_ticks, w[k].n++, w[k].anims += g_pr_anims;
+    if (tot > w[k].worst) {
+        w[k].worst = tot;
+        memcpy(w[k].max, g_pr, sizeof g_pr);
+    }
+    memset(g_pr, 0, sizeof g_pr);
+    g_pr_anims = 0;
+    u64 now = armGetSystemTick();
+    if (!since) since = now;
+    if (armTicksToNs(now - since) > 1000000000ull) {
+        since = now;
+        for (int j = 0; j < 2; j++) {
+            if (!w[j].n) continue;
+            char b[400];
+            int o = 0;
+            for (int i = 0; i < PF_N; i++)
+                o += snprintf(b + o, sizeof b - o, " %s %.2f/%.2f", PF_NAMES[i], armTicksToNs(w[j].sum[i]) / 1e6 / w[j].n,
+                              armTicksToNs(w[j].max[i]) / 1e6);
+            LOG("prof %s: %d frames %.1f ms, worst draw %.1f, %d jobs, %.1f anims:%s", j ? "ANIM" : "still", w[j].n,
+                armTicksToNs(w[j].total) / 1e6 / w[j].n, armTicksToNs(w[j].worst) / 1e6, g_pr_jobs / (w[0].n + w[1].n), (double)w[j].anims / w[j].n, b);
+        }
+        LOG("prof kept %d, taken %d, in place %d, other %d, covers over %d", g_pr_k[0], g_pr_k[1], g_pr_k[2], g_pr_k[3], g_pr_k[4]);
+        memset(g_pr_k, 0, sizeof g_pr_k);
+        memset(w, 0, sizeof w);
+        g_pr_jobs = 0;
+    }
+    g_pr_at = armGetSystemTick();
+}
+#define PROF_N(i) g_pr_k[i]++
+#else
+#define PROF(id) (void)0
+#define PROF_N(i) (void)0
+#endif
 
 static unsigned char *readAll(const char *path)
 {
@@ -87,8 +154,10 @@ extern u32 cpuwinPixelOffset(u32 width, u32 x, u32 y) __attribute__((weak));
 extern void *cpuwinGetDefault(void) __attribute__((weak));
 extern Result cpuwinPresentImage(void *win, u32 slot) __attribute__((weak));
 
-// Helper threads on cores 1 and 2: big copies are split between them and the UI thread.
-#define GFX_HELPERS 2
+// Helper threads on cores 1 to 4 (the system allows six; 2 helpers left 4K pages at about 48 fps): big copies are split between them and the UI thread.
+#ifndef GFX_HELPERS
+#define GFX_HELPERS 4
+#endif
 typedef void (*PartFn)(int part, int parts);
 static Thread g_wk[GFX_HELPERS];
 static UEvent g_wk_go[GFX_HELPERS], g_wk_done[GFX_HELPERS];
@@ -107,6 +176,10 @@ static void helperMain(void *arg)
     }
 }
 
+#ifdef GFX_PROF
+static void nothingPart(int part, int parts) { (void)part, (void)parts; }
+#endif
+static void runParts(PartFn fn);
 static void helpersStart(void)
 {
     for (int i = 0; i < GFX_HELPERS; i++) {
@@ -121,7 +194,16 @@ static void helpersStart(void)
         }
         g_wk_count++;
     }
-    LOG("gfx: %d helper thread(s) for copies", g_wk_count);
+    u64 cores = 0;
+    svcGetInfo(&cores, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+#ifdef GFX_PROF
+    {
+        u64 t = armGetSystemTick();
+        for (int i = 0; i < 200; i++) runParts(nothingPart);
+        LOG("gfx: an empty job on the helpers takes %.1f us", armTicksToNs(armGetSystemTick() - t) / 1e3 / 200);
+    }
+#endif
+    LOG("gfx: %d helper thread(s) for copies (cores allowed 0x%lx)", g_wk_count, (unsigned long)cores);
 }
 
 static void helpersStop(void)
@@ -142,6 +224,9 @@ static void runParts(PartFn fn)
         fn(0, 1);
         return;
     }
+#ifdef GFX_PROF
+    g_pr_jobs++;
+#endif
     g_wk_fn = fn;
     for (int i = 0; i < g_wk_count; i++) ueventSignal(&g_wk_go[i]);
     fn(0, g_wk_count + 1);
@@ -313,10 +398,8 @@ static void mixRows(int y0, int y1)
         uint32_t *row = g_canvas + (size_t)y * g_w + g_mix.x0;
         uint32_t *buf = g_mix.buf ? (uint32_t *)g_mix.buf + (size_t)(y - g_mix.y0) * g_mix.stride : NULL;
         if (g_mix.save) memcpy(buf, row, (size_t)n * 4);
-        else if (buf)
-            for (int x = 0; x < n; x++) row[x] = blend(row[x], buf[x], g_mix.a);
-        else
-            for (int x = 0; x < n; x++) row[x] = blend(row[x], 0xff000000u, g_mix.a);
+        else if (buf) pxBlendRow(row, buf, n, g_mix.a);
+        else pxBlendColor(row, n, 0xff000000u, g_mix.a);
     }
 }
 static void mixPart(int part, int parts)
@@ -332,6 +415,7 @@ static void mixRun(void)
 
 void gfxPageCapture(void)
 {
+    PROF(PF_PAGE);
     if (!g_page || g_page_w != g_w || g_page_h != g_h) {
         free(g_page);
         g_page = malloc((size_t)g_w * g_h * 4);
@@ -346,6 +430,7 @@ void gfxPageCapture(void)
 
 void gfxPageBlend(int old)
 {
+    PROF(PF_PAGE);
     if (old <= 0) return;
     bool same = g_page_ok && g_page_w == g_w && g_page_h == g_h;
     g_mix = (typeof(g_mix)){same ? g_page : NULL, g_w, 0, 0, g_w, g_h, old > 255 ? 255 : old, false};
@@ -391,8 +476,50 @@ typedef struct {
     int x0, y0, x1, y1;      // the part of it on the canvas
     uint32_t *under, *over;  // what was there, and the item as drawn
     size_t cap;
+    bool flat;               // one colour was there (bg), so nothing needed keeping
+    uint32_t bg;
+    uint64_t key;            // what the caller calls this picture (0: nothing)
+    struct AnimKept *kept;   // the picture kept from an earlier frame: nothing was drawn this time
 } AnimLevel;
+// Pictures of items that are zooming in, kept from the frame they were first drawn in, so the item
+// isn't drawn again (then read back and scaled) every frame of its animation: at 4K a screenful of
+// tiles coming in cost 4 to 5 ms a frame that way, and a frame has about 2 to spare.
+typedef struct AnimKept {
+    uint64_t key;
+    int W, H, ox, oy, n, rows;  // the rectangle's size; the part of it kept (the part on the canvas)
+    uint32_t *px;
+    size_t cap;
+    uint32_t used;  // frame last used
+    uint32_t bg;         // the page's colour when it was kept
+    int c0, c1;          // the columns that hold anything but the page's colour
+    uint8_t has[2160];   // and whether each row does: the rest needn't be read or written
+} AnimKept;
+#define ANIM_KEPT 16
+static AnimKept g_kept[ANIM_KEPT];
+static uint32_t g_kept_frame;
+static bool g_kept_any;
+static bool keptIs(const AnimKept *k, const AnimLevel *l)
+{
+    return k->px && k->key == l->key && k->W == l->W && k->H == l->H && k->ox == l->x0 - l->X && k->oy == l->y0 - l->Y &&
+           k->n == l->x1 - l->x0 && k->rows == l->y1 - l->y0;
+}
+// Once a frame: pictures not used for half a second are let go.
+static void keptFrame(void)
+{
+    g_kept_frame++;
+    if (!g_kept_any) return;
+    g_kept_any = false;
+    for (int i = 0; i < ANIM_KEPT; i++) {
+        AnimKept *k = &g_kept[i];
+        if (k->px && g_kept_frame - k->used > 30) {
+            free(k->px);
+            k->px = NULL, k->cap = 0, k->key = 0;
+        }
+        if (k->px) g_kept_any = true;
+    }
+}
 static AnimLevel g_an[2];
+static bool animKeep(AnimLevel *l);
 static int g_an_depth;
 static struct {
     AnimLevel *l;
@@ -469,17 +596,186 @@ static void animRun(int pass)
     else animRows(g_ap.l->y0, g_ap.l->y1);
 }
 
-void gfxAnimBegin(int x, int y, int w, int h)
+// Zoom over a plain background, in place. Shrinking towards the middle, every pixel takes its colour
+// from further out, so each quarter worked outwards from the middle never reads what it has written:
+// no copies are needed (they were most of the cost at 4K).
+static int g_zx[3840];  // for each column of the rectangle, the column it shows (from x0)
+static int g_zc0, g_zc1, g_zmid_x, g_zmid_y;  // the columns the item reaches; the middle
+static int g_zquad;
+static void zoomQuad(int q)
 {
-    if (g_an_depth++ >= 2) return;
+    const AnimLevel *l = g_ap.l;
+    const float cy = l->Y + l->H / 2.f;
+    const int n = l->x1 - l->x0, a = q & 1 ? g_zmid_x : 0, b = q & 1 ? n : g_zmid_x;  // its columns
+    const int c0 = a > g_zc0 ? a : g_zc0 < b ? g_zc0 : b, c1 = b < g_zc1 ? b : g_zc1 > c0 ? g_zc1 : c0;
+    const int dy = q & 2 ? 1 : -1, end = q & 2 ? l->y1 : l->y0 - 1;
+    uint32_t tmp[512];
+    for (int y = q & 2 ? g_zmid_y : g_zmid_y - 1; q & 2 ? y < end : y > end; y += dy) {
+        uint32_t *row = g_canvas + (size_t)y * g_w + l->x0;
+        int sy = (int)floorf((y + 0.5f - cy) / g_ap.sy + cy);
+        if (sy < l->y0 || sy >= l->y1) {
+            pxBlendColor(row + a, b - a, l->bg, 255);
+            continue;
+        }
+        const uint32_t *ov = g_canvas + (size_t)sy * g_w + l->x0;
+        // Outwards along the row too, as a row near the middle can be its own source.
+        for (int done = 0; done < c1 - c0;) {
+            int m = c1 - c0 - done > 512 ? 512 : c1 - c0 - done;
+            int i = q & 1 ? c0 + done : c1 - done - m;
+            pxGather(tmp, ov, g_zx + i, m);
+            pxLerpFrom(row + i, l->bg, tmp, m, g_ap.a);
+            done += m;
+        }
+        pxBlendColor(row + a, c0 - a, l->bg, 255);
+        pxBlendColor(row + c1, b - c1, l->bg, 255);
+    }
+}
+static void zoomPart(int part, int parts)
+{
+    (void)part, (void)parts;
+    for (int q; (q = __atomic_fetch_add(&g_zquad, 1, __ATOMIC_RELAXED)) < 4;) zoomQuad(q);
+}
+static void zoomColumns(const AnimLevel *l);
+static void zoomInPlace(AnimLevel *l)
+{
+    const float cx = l->X + l->W / 2.f, cy = l->Y + l->H / 2.f;
+    const int n = l->x1 - l->x0;
+    zoomColumns(l);
+    int mx = (int)ceilf(cx - 0.5f) - l->x0, my = (int)ceilf(cy - 0.5f);
+    g_zmid_x = mx < 0 ? 0 : mx > n ? n : mx;
+    g_zmid_y = my < l->y0 ? l->y0 : my > l->y1 ? l->y1 : my;
+    g_zquad = 0;
+    if ((size_t)n * (l->y1 - l->y0) >= 20000) runParts(zoomPart);
+    else zoomPart(0, 1);
+}
+
+// The item kept in k, part way in, onto the plain page.
+static const AnimKept *g_zk;
+static int g_zk0, g_zk1;  // the columns of the rectangle that show the picture's c0..c1
+static void keptPart(int part, int parts)
+{
+    const AnimLevel *l = g_ap.l;
+    const AnimKept *k = g_zk;
+    const float cy = l->Y + l->H / 2.f;
+    int ya = (int)floorf(cy - l->H * g_ap.sy / 2) - 1, yb = (int)ceilf(cy + l->H * g_ap.sy / 2) + 1;
+    if (ya < l->y0) ya = l->y0;
+    if (yb > l->y1) yb = l->y1;
+    if (yb <= ya) return;
+    int n = yb - ya, y1 = ya + n * (part + 1) / parts;
+    uint32_t tmp[512];
+    for (int y = ya + n * part / parts; y < y1; y++) {
+        int sy = (int)floorf((y + 0.5f - cy) / g_ap.sy + cy);
+        if (sy < l->y0 || sy >= l->y1 || !k->has[sy - l->y0]) continue;
+        const uint32_t *ov = k->px + (size_t)(sy - l->y0) * k->n;
+        uint32_t *row = g_canvas + (size_t)y * g_w + l->x0;
+        for (int i = g_zk0; i < g_zk1; i += 512) {
+            int m = g_zk1 - i > 512 ? 512 : g_zk1 - i;
+            pxGather(tmp, ov, g_zx + i, m);
+            if (k->bg != l->bg) pxShift(tmp, m, k->bg, l->bg);
+            pxLerpFrom(row + i, l->bg, tmp, m, g_ap.a);
+        }
+    }
+}
+static void zoomColumns(const AnimLevel *l)
+{
+    const float cx = l->X + l->W / 2.f;
+    const int n = l->x1 - l->x0;
+    g_zc0 = n, g_zc1 = 0;
+    for (int i = 0; i < n; i++) {
+        int sx = (int)floorf((l->x0 + i + 0.5f - cx) / g_ap.sx + cx) - l->x0;
+        if (sx >= 0 && sx < n) {
+            if (g_zc0 == n) g_zc0 = i;
+            g_zc1 = i + 1;
+        }
+        g_zx[i] = sx;
+    }
+    if (g_zc1 <= g_zc0) g_zc0 = g_zc1 = 0;
+}
+static AnimLevel *g_kept_last;  // the level gfxAnimEndKeep last drew from its kept picture (this frame)
+static void keptDraw(AnimLevel *l)
+{
+    g_kept_last = l;
+    zoomColumns(l);
+    g_zk = l->kept;
+    l->kept->used = g_kept_frame;
+    g_zk0 = g_zc0, g_zk1 = g_zc1;
+    while (g_zk0 < g_zk1 && g_zx[g_zk0] < g_zk->c0) g_zk0++;
+    while (g_zk1 > g_zk0 && g_zx[g_zk1 - 1] >= g_zk->c1) g_zk1--;
+    if ((size_t)(g_zk1 - g_zk0) * (l->y1 - l->y0) >= 20000) runParts(keptPart);
+    else keptPart(0, 1);
+}
+// Keeps the item as it stands on the canvas now, under the level's key.
+static void keptTake(const AnimLevel *l)
+{
+    AnimKept *k = &g_kept[0];
+    for (int i = 0; i < ANIM_KEPT; i++) {
+        if (!g_kept[i].px) {
+            k = &g_kept[i];
+            break;
+        }
+        if (g_kept_frame - g_kept[i].used > g_kept_frame - k->used) k = &g_kept[i];
+    }
+    if (k->px && g_kept_frame - k->used < 2) return;  // all in use this frame
+    int n = l->x1 - l->x0, rows = l->y1 - l->y0;
+    size_t need = (size_t)n * rows * 4;
+    if (need > k->cap) {
+        free(k->px);
+        k->px = malloc(need);
+        k->cap = k->px ? need : 0;
+        if (!k->px) {
+            k->key = 0;
+            return;
+        }
+    }
+    k->c0 = n, k->c1 = 0, k->bg = l->bg;
+    for (int y = 0; y < rows; y++) {
+        uint32_t *row = k->px + (size_t)y * n;
+        memcpy(row, g_canvas + (size_t)(l->y0 + y) * g_w + l->x0, (size_t)n * 4);
+        int a = 0, b = n;
+        while (a < n && row[a] == l->bg) a++;
+        while (b > a && row[b - 1] == l->bg) b--;
+        k->has[y] = b > a;
+        if (b > a && a < k->c0) k->c0 = a;
+        if (b > k->c1) k->c1 = b;
+    }
+    k->key = l->key, k->W = l->W, k->H = l->H, k->ox = l->x0 - l->X, k->oy = l->y0 - l->Y, k->n = n, k->rows = rows;
+    k->used = g_kept_frame;
+    g_kept_any = true;
+}
+
+void gfxAnimBegin(int x, int y, int w, int h) { gfxAnimBeginKeep(x, y, w, h, 0); }
+void gfxAnimEnd(int style, float t) { gfxAnimEndKeep(style, t, false); }
+
+bool gfxAnimBeginKeep(int x, int y, int w, int h, uint64_t key)
+{
+    PROF(PF_ANIM);
+    if (g_an_depth++ >= 2) return false;
     AnimLevel *l = &g_an[g_an_depth - 1];
+    l->key = g_an_depth == 1 ? key : 0, l->kept = NULL;
     l->X = P(x), l->Y = P(y), l->W = P(x + w) - l->X, l->H = P(y + h) - l->Y;
     l->x0 = l->X < 0 ? 0 : l->X, l->y0 = l->Y < 0 ? 0 : l->Y;
     l->x1 = l->X + l->W > g_w ? g_w : l->X + l->W, l->y1 = l->Y + l->H > g_h ? g_h : l->Y + l->H;
     if (l->x1 <= l->x0 || l->y1 <= l->y0) {
         l->x1 = l->x0;
-        return;
+        return false;
     }
+    l->bg = g_canvas[(size_t)l->y0 * g_w + l->x0];
+    l->flat = l->x1 - l->x0 <= 3840;
+    for (int yy = l->y0; l->flat && yy < l->y1; yy += 8)  // (a look at every 8th row: the page under a tile is plain)
+        l->flat = pxAll(g_canvas + (size_t)yy * g_w + l->x0, l->x1 - l->x0, l->bg);
+    if (!l->flat) {
+        l->key = 0;
+        animKeep(l);
+        return false;
+    }
+    for (int i = 0; l->key && i < ANIM_KEPT; i++)
+        if (keptIs(&g_kept[i], l)) l->kept = &g_kept[i];
+    return l->kept != NULL;
+}
+
+// Keeps what is under the item now.
+static bool animKeep(AnimLevel *l)
+{
     size_t need = (size_t)(l->x1 - l->x0) * (l->y1 - l->y0) * 4;
     if (need > l->cap) {
         free(l->under);
@@ -490,17 +786,31 @@ void gfxAnimBegin(int x, int y, int w, int h)
             free(l->under), free(l->over);
             l->under = l->over = NULL;
             l->x1 = l->x0;
-            return;
+            return false;
         }
+    }
+    if (l->flat) {
+        for (size_t i = 0, n = need / 4; i < n; i++) l->under[i] = l->bg;
+        return true;
     }
     g_ap.l = l;
     animRun(0);
+    return true;
 }
 
-void gfxAnimEnd(int style, float t)
+void gfxAnimEndKeep(int style, float t, bool keep)
 {
+    PROF(PF_ANIM);
     if (g_an_depth <= 0 || g_an_depth-- > 2) return;
     AnimLevel *l = &g_an[g_an_depth];
+    if (l->kept && (t >= 1 || style != ANIM_ZOOM)) {  // (not asked for by the app: the item whole)
+        g_ap.l = l, g_ap.sx = g_ap.sy = 1, g_ap.a = 256;
+        keptDraw(l);
+        return;
+    }
+#ifdef GFX_PROF
+    g_pr_anims++;
+#endif
     if (l->x1 <= l->x0 || t >= 1 || style <= ANIM_OFF || style >= ANIM_COUNT) return;
     t = clamp01(t);
     float u = 1 - t, e = 1 - u * u * u;
@@ -521,6 +831,27 @@ void gfxAnimEnd(int style, float t)
         g_ap.block = (int)(u * u * 34 * g_s) + 1;
         g_ap.a = (int)(256 * clamp01(t * 3));
     }
+    if (l->kept) {
+        PROF_N(0);
+        keptDraw(l);
+        return;
+    }
+    PROF_N(l->flat && style == ANIM_ZOOM ? 2 : 3);
+    if (l->flat && style == ANIM_ZOOM) {
+        if (keep && l->key) PROF_N(1);
+        if (keep && l->key) keptTake(l);
+        zoomInPlace(l);
+        return;
+    }
+    if (l->flat && style == ANIM_FADE) {  // in place
+        for (int y = l->y0; y < l->y1; y++) {
+            uint32_t *row = g_canvas + (size_t)y * g_w + l->x0;
+            pxLerpFrom(row, l->bg, row, l->x1 - l->x0, g_ap.a);
+        }
+        return;
+    }
+    if (l->flat && !animKeep(l)) return;
+    g_ap.l = l;
     animRun(1);
     animRun(2);
 }
@@ -568,6 +899,7 @@ static void smoothPart(int part, int parts)
 
 void gfxImageSmooth(int x, int y, int w, int h, const uint32_t *px, int iw, int ih)
 {
+    PROF(PF_IMAGE);
     if (!px || iw <= 0 || ih <= 0) return;
     int x0 = P(x), y0 = P(y), dw = P(x + w) - x0, dh = P(y + h) - y0;
     if (dw <= 0 || dh <= 0 || dw > 3840) return;
@@ -684,6 +1016,7 @@ bool gfxInit(void)
                                        stbtt_GetFontOffsetForIndex(g_fonts[i].data, 0));
         if (!g_fonts[i].ok) LOG("gfx: font %s did not load", files[i]);
     }
+    gfxSetFont("outfit");  // the app's typeface (Luke's pick, 19 Dec); Inter stays for what Outfit lacks
     helpersStart();
     g_cap_w = displayWantW(true);
     if (fbOpenUpTo(g_cap_w)) {
@@ -752,12 +1085,44 @@ void gfxExit(void)
     for (int i = 0; i < 2; i++) free(g_fonts[i].data);
 }
 
+void gfxSetFont(const char *stem)
+{
+    for (int i = 0; i < GLYPH_SLOTS; i++) free(g_glyphs[i].bitmap);
+    memset(g_glyphs, 0, sizeof g_glyphs);
+    g_alt_on = false;
+    for (int i = 0; i < 2; i++) {
+        free(g_alt[i].data);
+        memset(&g_alt[i], 0, sizeof g_alt[i]);
+    }
+    if (!stem || !stem[0]) return;
+    for (int i = 0; i < 2; i++) {
+        char path[160];
+        snprintf(path, sizeof path, "romfs:/fonts/%s_%s.ttf", stem, i ? "bold" : "regular");
+        g_alt[i].data = readAll(path);
+        g_alt[i].ok = g_alt[i].data && stbtt_InitFont(&g_alt[i].info, g_alt[i].data, stbtt_GetFontOffsetForIndex(g_alt[i].data, 0));
+        int x0, y0, x1, y1, bx0, by0, bx1, by1;
+        if (!g_alt[i].ok || !g_fonts[i].ok || !stbtt_GetCodepointBox(&g_alt[i].info, 'H', &x0, &y0, &x1, &y1) || y1 <= 0 ||
+            !stbtt_GetCodepointBox(&g_fonts[i].info, 'H', &bx0, &by0, &bx1, &by1)) {
+            LOG("gfx: font %s did not load", path);
+            g_alt[i].ok = false;
+            continue;
+        }
+        g_alt_per_px[i] = by1 * stbtt_ScaleForPixelHeight(&g_fonts[i].info, 1.f) / y1;
+        g_alt_on = true;
+    }
+}
+
 void gfxBeginFrame(void) {}
 
 void gfxEndFrame(void)
 {
     g_patch_on = false;  // patches cover one frame's overlays
+    keptFrame();
+    g_kept_last = NULL;
     u64 t0 = armGetSystemTick(), t1 = t0;
+#ifdef GFX_PROF
+    pfEnter(PF_OTHER);  // what comes after this is the screen's time, not drawing
+#endif
     if (g_fb_ok && g_direct) {
         if (g_fast) presentFast();
         else framebufferEnd(&g_fb);
@@ -787,15 +1152,21 @@ void gfxEndFrame(void)
         t1 = armGetSystemTick();
     }
     u64 t2 = armGetSystemTick();
+#ifdef GFX_PROF
+    g_pr_at = t2;
+    if (g_t_last) pfFrame(t2 - g_t_last);
+#endif
     if (g_t_last) {
         g_t_sum += t2 - g_t_last;
         g_t_present += t1 - t0;
         g_t_wait += t2 - t1;
+        if (armTicksToNs(t2 - g_t_last) > 18500000ull) g_t_late++;
         if (++g_t_frames == 300) {
             float ms = armTicksToNs(g_t_sum) / 1e6f / g_t_frames;
-            LOG("gfx: %dx%d, %.1f ms a frame (%.0f fps): drawing %.1f, to screen %.1f, waiting %.1f", g_w, g_h, ms,
+            LOG("gfx: %dx%d, %.1f ms a frame (%.0f fps): drawing %.1f, to screen %.1f, waiting %.1f, %d late", g_w, g_h, ms,
                 1000.f / ms, ms - armTicksToNs(g_t_present + g_t_wait) / 1e6f / g_t_frames,
-                armTicksToNs(g_t_present) / 1e6f / g_t_frames, armTicksToNs(g_t_wait) / 1e6f / g_t_frames);
+                armTicksToNs(g_t_present) / 1e6f / g_t_frames, armTicksToNs(g_t_wait) / 1e6f / g_t_frames, g_t_late);
+            g_t_late = 0;
             if (g_snap_hits || g_snap_saves) LOG("gfx: snapshot reused %d, saved %d", g_snap_hits, g_snap_saves);
             g_snap_hits = g_snap_saves = 0;
             g_t_sum = g_t_present = g_t_wait = 0;
@@ -834,6 +1205,7 @@ static void fillPart(int part, int parts)
 // Real-pixel span [x0, x1) x [y0, y1), clipped. Big areas are split between the helper threads.
 static void fillReal(int x0, int y0, int x1, int y1, uint32_t color, int alpha)
 {
+    PROF(PF_FILL);
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > g_w) x1 = g_w;
@@ -925,7 +1297,7 @@ static void fillRows(int x0, int y0, int x1, int y1, uint32_t color, int alpha)
             }
             for (; x < x1; x++) row[x] = color;
         } else
-            for (int x = x0; x < x1; x++) row[x] = blend(row[x], color, alpha);
+            pxBlendColor(row + x0, x1 - x0, color, alpha);
     }
 }
 
@@ -960,23 +1332,86 @@ void gfxRectAlpha(int x, int y, int w, int h, uint32_t color, int alpha)
 // A fade of one colour from opacity a0 (0..255) at the top to a1 at the bottom, worked out on
 // every real pixel row (not on logical rows, which come out 1 or 2 pixels tall when scaled) and
 // with a 4x4 ordered dither between neighbouring levels, so a soft fade shows no bands.
-void gfxFadeRect(int x, int y, int w, int h, uint32_t color, float a0, float a1)
+static struct { int x0, y0, x1, y1, c0, c1, rows; float a0, a1; uint32_t color; const uint8_t *m; } g_fr;
+static void fadeRectPart(int part, int parts)
 {
     static const uint8_t bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
-    int x0 = P(x), y0 = P(y), x1 = P(x + w), y1 = P(y + h), rows = y1 - y0;
-    if (rows <= 0) return;
-    if (x0 < 0) x0 = 0;
-    if (x1 > g_w) x1 = g_w;
-    for (int yy = y0 < 0 ? 0 : y0; yy < y1 && yy < g_h; yy++) {
-        float a = a0 + (a1 - a0) * ((yy - y0 + 0.5f) / rows);
+    uint8_t m[512];
+    const int x0 = g_fr.x0, x1 = g_fr.x1, n = g_fr.c1 - g_fr.c0;
+    for (int yy = g_fr.c0 + n * part / parts; yy < g_fr.c0 + n * (part + 1) / parts; yy++) {
+        uint32_t *row = g_canvas + (size_t)yy * g_w + x0;
+        if (g_fr.m) {
+            pxMask(row, g_fr.m, x1 - x0, g_fr.color);
+            continue;
+        }
+        float a = g_fr.a0 + (g_fr.a1 - g_fr.a0) * ((yy - g_fr.y0 + 0.5f) / g_fr.rows);
         if (a < 0) a = 0;
         if (a > 255) a = 255;
         int base = (int)a, frac = (int)((a - base) * 16);
         if (base <= 0 && frac == 0) continue;
-        uint32_t *row = g_canvas + (size_t)yy * g_w;
         const uint8_t *d = bayer[yy & 3];
-        for (int xx = x0; xx < x1; xx++) row[xx] = blend(row[xx], color, base + (frac > d[xx & 3]));
+        uint8_t pat[4];
+        for (int k = 0; k < 4; k++) pat[k] = (uint8_t)(base + (frac > d[(x0 + k) & 3]) > 255 ? 255 : base + (frac > d[(x0 + k) & 3]));
+        for (int i = 0; i < 512; i += 4) memcpy(m + i, pat, 4);
+        for (int i = 0; i < x1 - x0; i += 512) pxMask(row + i, m, x1 - x0 - i > 512 ? 512 : x1 - x0 - i, g_fr.color);
     }
+}
+static void fadeRectRun(void)
+{
+    if (g_fr.c1 <= g_fr.c0 || g_fr.x1 <= g_fr.x0) return;
+    if ((size_t)(g_fr.x1 - g_fr.x0) * (g_fr.c1 - g_fr.c0) >= 60000) runParts(fadeRectPart);
+    else fadeRectPart(0, 1);
+}
+
+void gfxFadeRect(int x, int y, int w, int h, uint32_t color, float a0, float a1)
+{
+    PROF(PF_FADE);
+    int x0 = P(x), y0 = P(y), x1 = P(x + w), y1 = P(y + h);
+    if (y1 <= y0) return;
+    g_fr = (typeof(g_fr)){x0 < 0 ? 0 : x0, y0, x1 > g_w ? g_w : x1, y1, y0 < 0 ? 0 : y0, y1 > g_h ? g_h : y1, y1 - y0, a0, a1, color, NULL};
+    fadeRectRun();
+}
+
+// The same across: clear at the left, the colour (strength 0..1 of it) at the right, eased.
+void gfxFadeRectX(int x, int y, int w, int h, uint32_t color, float strength)
+{
+    PROF(PF_FADE);
+    static uint8_t m[3840];
+    int x0 = P(x), y0 = P(y), x1 = P(x + w), y1 = P(y + h), cols = x1 - x0;
+    if (cols <= 0 || cols > 3840) return;
+    for (int i = 0; i < cols; i++) {
+        float f = (i + 1) / (float)cols;
+        m[i] = (uint8_t)(255 * strength * f * f * (3 - 2 * f) + 0.5f);
+    }
+    int i0 = x0 < 0 ? -x0 : 0, i1 = x1 > g_w ? g_w - x0 : cols;
+    g_fr = (typeof(g_fr)){x0 + i0, y0, x0 + i1, y1, y0 < 0 ? 0 : y0, y1 > g_h ? g_h : y1, y1 - y0, 0, 0, color, m + i0};
+    fadeRectRun();
+}
+
+// A shape's mask kept to draw again: gfxAAEndKeep instead of gfxAAEnd paints it and keeps it in m,
+// placed from the real pixel (ax, ay); false (nothing kept) when it was cut by the canvas edge.
+bool gfxAAEndKeep(uint32_t color, GfxMask *m, int ax, int ay)
+{
+    if (!g_aa.on) return false;
+    int w = g_aa.w, h = g_aa.y1 - g_aa.y0;
+    bool whole = g_aa.x0 > 0 && g_aa.y0 > 0 && g_aa.x1 < g_w && g_aa.y1 < g_h;
+    uint8_t *cov = whole ? malloc((size_t)w * h) : NULL;
+    if (cov) {
+        memcpy(cov, g_aa.cov, (size_t)w * h);
+        free(m->cov);
+        *m = (GfxMask){w, h, g_aa.x0 - ax, g_aa.y0 - ay, cov};
+    }
+    gfxAAEnd(color);
+    return cov != NULL;
+}
+
+void gfxMaskDraw(const GfxMask *m, int ax, int ay, uint32_t color)
+{
+    PROF(PF_AA);
+    int x0 = ax + m->ox, y0 = ay + m->oy, i0 = x0 < 0 ? -x0 : 0, i1 = x0 + m->w > g_w ? g_w - x0 : m->w;
+    if (!m->cov || i1 <= i0) return;
+    for (int j = 0; j < m->h; j++)
+        if (y0 + j >= 0 && y0 + j < g_h) pxMask(g_canvas + (size_t)(y0 + j) * g_w + x0 + i0, m->cov + (size_t)j * m->w + i0, i1 - i0, color);
 }
 
 // ---- smooth edges: shapes are worked out on AA_SUB sub-rows of each pixel row, and the
@@ -1052,13 +1487,13 @@ void gfxAAErase(bool on) { g_aa.erase = on; }
 
 void gfxAAEnd(uint32_t color)
 {
+    PROF(PF_AA);
     if (!g_aa.on) return;
     g_aa.on = g_aa.erase = false;
     for (int y = g_aa.y0; y < g_aa.y1; y++) {
         const uint8_t *m = g_aa.cov + (size_t)(y - g_aa.y0) * g_aa.w;
         uint32_t *row = g_canvas + (size_t)y * g_w + g_aa.x0;
-        for (int i = 0; i < g_aa.w; i++)
-            if (m[i]) row[i] = blend(row[i], color, m[i]);
+        pxMask(row, m, g_aa.w, color);
     }
 }
 
@@ -1107,6 +1542,7 @@ static void roundReal(int x0, int y0, int x1, int y1, float r, uint32_t color)
 
 void gfxRoundRect(int x, int y, int w, int h, int r, uint32_t color)
 {
+    PROF(PF_ROUND);
     roundReal(P(x), P(y), P(x + w), P(y + h), r * g_s, color);
 }
 
@@ -1140,7 +1576,11 @@ static Glyph *glyph(int font, int px, uint32_t cp)
         if (!g->used) {
             stbtt_fontinfo *fi = &g_fonts[font].info;
             float scale = stbtt_ScaleForPixelHeight(fi, (float)px);
-            int index = stbtt_FindGlyphIndex(fi, (int)cp);
+            int index = 0;
+            if (g_alt_on && g_alt[font].ok && (index = stbtt_FindGlyphIndex(&g_alt[font].info, (int)cp)) != 0) {
+                fi = &g_alt[font].info;
+                scale = g_alt_per_px[font] * px;
+            } else index = stbtt_FindGlyphIndex(fi, (int)cp);
             if (!index && cp > 127) index = stbtt_FindGlyphIndex(fi, '?');
             int adv, lsb, w = 0, hh = 0, xo = 0, yo = 0;
             stbtt_GetGlyphHMetrics(fi, index, &adv, &lsb);
@@ -1199,20 +1639,16 @@ int gfxTextWidth(int px, int font, const char *s)
 // Draws from real x along real baseline; returns the real width.
 static int drawRunReal(int x, int base, int rpx, int font, uint32_t color, const char *s, const char *stop)
 {
+    PROF(PF_TEXT);
     int x0 = x;
     while (s && *s && (!stop || s < stop)) {
         Glyph *g = glyph(font, rpx, utf8Next(&s));
         if (!g) continue;
-        for (int j = 0; j < g->h; j++) {
+        int gx = x + g->xoff, i0 = gx < 0 ? -gx : 0, i1 = gx + g->w > g_w ? g_w - gx : g->w;
+        for (int j = 0; j < g->h && i0 < i1; j++) {
             int yy = base + g->yoff + j;
             if (yy < 0 || yy >= g_h) continue;
-            const unsigned char *src = g->bitmap + (size_t)j * g->w;
-            uint32_t *row = g_canvas + (size_t)yy * g_w;
-            for (int i = 0; i < g->w; i++) {
-                int xx = x + g->xoff + i;
-                if (xx < 0 || xx >= g_w || !src[i]) continue;
-                row[xx] = blend(row[xx], color, src[i]);
-            }
+            pxMask(g_canvas + (size_t)yy * g_w + gx + i0, g->bitmap + (size_t)j * g->w + i0, i1 - i0, color);
         }
         x += g->advance;
     }
@@ -1325,6 +1761,7 @@ static void imagePart(int part, int parts)
 
 void gfxImage(int x, int y, int w, int h, const uint8_t *rgba, int iw, int ih)
 {
+    PROF(PF_IMAGE);
     if (!rgba || iw <= 0 || ih <= 0) return;
     int x0 = P(x), y0 = P(y), x1 = P(x + w), y1 = P(y + h);
     int dw = x1 - x0, dh = y1 - y0;
@@ -1337,6 +1774,121 @@ void gfxImage(int x, int y, int w, int h, const uint8_t *rgba, int iw, int ih)
     g_img.avg = iw >= 2 * dw && ih >= 2 * dh;  // shrinking by 2 or more: average 2x2 so covers don't sparkle
     if (dw * dh >= 60000) runParts(imagePart);
     else imagePart(0, 1);
+}
+
+// A picture part way in by the Zoom load-in animation (t 0..1), straight onto what is there: the same
+// picture as gfxAnimBegin, gfxImage, gfxAnimEnd(ANIM_ZOOM, t), in one pass.
+static struct { float cy, s; int c0, c1, a; } g_iz;
+static void imageZoomPart(int part, int parts)
+{
+    const int iw = g_img.iw, ih = g_img.ih, dh = g_img.dh, c0 = g_iz.c0;
+    const float half = dh * g_iz.s / 2;
+    int y0 = (int)floorf(g_iz.cy - half), y1 = (int)ceilf(g_iz.cy + half), rows = y1 - y0;
+    if (y0 + rows * (part + 1) / parts < y1) y1 = y0 + rows * (part + 1) / parts;
+    uint32_t tmp[512];
+    for (int y = y0 + rows * part / parts; y < y1; y++) {
+        int j = (int)floorf((y + 0.5f - g_iz.cy) / g_iz.s + g_iz.cy) - g_img.y0;
+        if (y < 0 || y >= g_h || j < 0 || j >= dh) continue;
+        int sy = (j * ih + ih / 2) / dh;
+        if (sy >= ih) sy = ih - 1;
+        const uint32_t *s0 = (const uint32_t *)(g_img.rgba + (size_t)sy * iw * 4), *s1 = sy + 1 < ih ? s0 + iw : s0;
+        uint32_t *row = g_canvas + (size_t)y * g_w + g_img.x0;
+        for (int i = c0; i < g_iz.c1; i += 512) {
+            int m = g_iz.c1 - i > 512 ? 512 : g_iz.c1 - i;
+            if (g_img.avg)
+                for (int k = 0; k < m; k++) {
+                    int sx = g_img_sx[i + k], sx2 = sx + 1 < iw ? sx + 1 : sx;
+                    uint32_t a = s0[sx], b = s0[sx2], c = s1[sx], d = s1[sx2];
+                    uint32_t rb = ((a & 0x00ff00ffu) + (b & 0x00ff00ffu) + (c & 0x00ff00ffu) + (d & 0x00ff00ffu) + 0x00020002u) >> 2;
+                    uint32_t g = ((a & 0x0000ff00u) + (b & 0x0000ff00u) + (c & 0x0000ff00u) + (d & 0x0000ff00u) + 0x00000200u) >> 2;
+                    tmp[k] = (rb & 0x00ff00ffu) | (g & 0x0000ff00u);
+                }
+            else pxGather(tmp, s0, g_img_sx + i, m);
+            pxLerpRow(row + i, row + i, tmp, m, g_iz.a);
+        }
+    }
+}
+void gfxImageZoom(int x, int y, int w, int h, const uint8_t *rgba, int iw, int ih, float t)
+{
+    PROF(PF_ANIM);
+    if (!rgba || iw <= 0 || ih <= 0) return;
+    int x0 = P(x), y0 = P(y), dw = P(x + w) - x0, dh = P(y + h) - y0;
+    if (dw <= 0 || dh <= 0 || dw > 3840) return;
+    float u = 1 - clamp01(t), e = 1 - u * u * u, cx = x0 + dw / 2.f;
+    g_iz = (typeof(g_iz)){y0 + dh / 2.f, 0.72f + 0.28f * e, dw, 0, (int)(256 * e)};
+    for (int i = 0; i < dw; i++) {
+        int k = (int)floorf((x0 + i + 0.5f - cx) / g_iz.s + cx) - x0, sx = (k * iw + iw / 2) / dw;
+        if (k < 0 || k >= dw || x0 + i < 0 || x0 + i >= g_w) continue;
+        if (g_iz.c0 == dw) g_iz.c0 = i;
+        g_iz.c1 = i + 1;
+        g_img_sx[i] = sx < iw ? sx : iw - 1;
+    }
+    if (g_iz.c1 <= g_iz.c0) return;
+    g_img.rgba = rgba, g_img.iw = iw, g_img.ih = ih, g_img.x0 = x0, g_img.y0 = y0, g_img.dw = dw, g_img.dh = dh;
+    g_img.avg = iw >= 2 * dw && ih >= 2 * dh;
+    if (dw * dh >= 20000) runParts(imageZoomPart);
+    else imageZoomPart(0, 1);
+}
+
+// A cover part way in (t) on an item that gfxAnimEndKeep has just drawn from its kept picture, itself
+// part way in: what drawing the cover into the item with gfxImageZoom and zooming the lot would give.
+static struct { int y0, dh, a; float cy, s; const AnimLevel *l; float s2; int a2; } g_io;
+static int g_io_col[3840];
+static void imageOverPart(int part, int parts)
+{
+    const AnimLevel *l = g_io.l;
+    const int iw = g_img.iw, ih = g_img.ih, dh = g_img.dh;
+    const float cy2 = l->Y + l->H / 2.f;
+    int rows = l->y1 - l->y0, y1 = l->y0 + rows * (part + 1) / parts;
+    uint32_t tmp[512], mid[512];
+    for (int y = l->y0 + rows * part / parts; y < y1; y++) {
+        int py = (int)floorf((y + 0.5f - cy2) / g_io.s2 + cy2);                  // the item's row shown here
+        int j = (int)floorf((py + 0.5f - g_io.cy) / g_io.s + g_io.cy) - g_img.y0;  // the cover's row shown there
+        if (py < l->y0 || py >= l->y1 || j < 0 || j >= dh) continue;
+        int sy = (j * ih + ih / 2) / dh;
+        if (sy >= ih) sy = ih - 1;
+        const uint32_t *s0 = (const uint32_t *)(g_img.rgba + (size_t)sy * iw * 4), *s1 = sy + 1 < ih ? s0 + iw : s0;
+        uint32_t *row = g_canvas + (size_t)y * g_w + l->x0;
+        for (int i = g_iz.c0; i < g_iz.c1; i += 512) {
+            int m = g_iz.c1 - i > 512 ? 512 : g_iz.c1 - i;
+            if (g_img.avg)
+                for (int k = 0; k < m; k++) {
+                    int sx = g_io_col[i + k], sx2 = sx + 1 < iw ? sx + 1 : sx;
+                    uint32_t a = s0[sx], b = s0[sx2], c = s1[sx], d = s1[sx2];
+                    uint32_t rb = ((a & 0x00ff00ffu) + (b & 0x00ff00ffu) + (c & 0x00ff00ffu) + (d & 0x00ff00ffu) + 0x00020002u) >> 2;
+                    uint32_t g = ((a & 0x0000ff00u) + (b & 0x0000ff00u) + (c & 0x0000ff00u) + (d & 0x0000ff00u) + 0x00000200u) >> 2;
+                    tmp[k] = (rb & 0x00ff00ffu) | (g & 0x0000ff00u);
+                }
+            else pxGather(tmp, s0, g_io_col + i, m);
+            pxLerpFrom(mid, l->bg, tmp, m, g_io.a2);
+            pxLerpRow(row + i, row + i, mid, m, g_io.a);
+        }
+    }
+}
+void gfxImageZoomOver(int x, int y, int w, int h, const uint8_t *rgba, int iw, int ih, float t)
+{
+    PROF(PF_ANIM);
+    const AnimLevel *l = g_kept_last;
+    if (!l || !rgba || iw <= 0 || ih <= 0) return;
+    int x0 = P(x), y0 = P(y), dw = P(x + w) - x0, dh = P(y + h) - y0;
+    if (dw <= 0 || dh <= 0) return;
+    float u = 1 - clamp01(t), e = 1 - u * u * u, s = 0.72f + 0.28f * e, cx = x0 + dw / 2.f;
+    g_io = (typeof(g_io)){y0, dh, (int)(256 * e), y0 + dh / 2.f, s, l, g_ap.sy, g_ap.a};
+    int n = l->x1 - l->x0;
+    g_iz.c0 = n, g_iz.c1 = 0;
+    for (int i = 0; i < n; i++) {  // (g_zx: the item's column shown at each of its columns, from keptDraw)
+        int px = l->x0 + g_zx[i], k = (int)floorf((px + 0.5f - cx) / s + cx) - x0, sx = (k * iw + iw / 2) / dw;
+        if (g_zx[i] < 0 || g_zx[i] >= n || k < 0 || k >= dw) continue;
+        if (g_iz.c0 == n) g_iz.c0 = i;
+        g_iz.c1 = i + 1;
+        g_io_col[i] = sx < iw ? sx : iw - 1;
+    }
+    if (g_iz.c1 <= g_iz.c0) return;
+    PROF_N(4);
+    g_img.rgba = rgba, g_img.iw = iw, g_img.ih = ih, g_img.x0 = x0, g_img.y0 = y0, g_img.dw = dw, g_img.dh = dh;
+    g_img.avg = iw >= 2 * dw && ih >= 2 * dh;
+    if (dw * dh >= 20000) runParts(imageOverPart);
+    else imageOverPart(0, 1);
 }
 
 // Scanline fill in real pixels: a pixel is filled when its centre is inside.

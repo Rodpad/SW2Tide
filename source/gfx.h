@@ -15,6 +15,8 @@
 enum { FONT_REGULAR = 0, FONT_BOLD = 1 };
 
 bool gfxInit(void);
+// The typeface of all text: romfs:/fonts/<stem>_regular.ttf and _bold.ttf, or NULL for the built-in one.
+void gfxSetFont(const char *stem);
 void gfxExit(void);
 void gfxBeginFrame(void);
 // true: draw at 1920x1080 for now (much faster at 4K; the screen scales it up), false: back to
@@ -39,8 +41,21 @@ void gfxLayerEnd(int alpha);
 // AnimEnd shows it part way in (t 0..1) in one of the styles. One may sit inside another.
 enum { ANIM_OFF, ANIM_FADE, ANIM_RISE, ANIM_SLIDE, ANIM_ZOOM, ANIM_POP, ANIM_FLIP, ANIM_WIPE, ANIM_IRIS, ANIM_PIXELS,
        ANIM_BLINDS, ANIM_COUNT };
+void gfxFadeRectX(int x, int y, int w, int h, uint32_t color, float strength);
+typedef struct { int w, h, ox, oy; uint8_t *cov; } GfxMask;
+bool gfxAAEndKeep(uint32_t color, GfxMask *m, int ax, int ay);
+void gfxMaskDraw(const GfxMask *m, int ax, int ay, uint32_t color);
 void gfxAnimBegin(int x, int y, int w, int h);
 void gfxAnimEnd(int style, float t);
+// The same for an item that looks the same from frame to frame while it comes in: key (not 0) stands
+// for all that it shows. gfxAnimBeginKeep returns true when it has the item's picture from an earlier
+// frame: then draw nothing before gfxAnimEndKeep. keep false: the picture just drawn isn't final yet.
+bool gfxAnimBeginKeep(int x, int y, int w, int h, uint64_t key);
+void gfxAnimEndKeep(int style, float t, bool keep);
+// A cover part way in (t) on the item gfxAnimEndKeep has just drawn from its kept picture.
+void gfxImageZoomOver(int x, int y, int w, int h, const uint8_t *rgba, int iw, int ih, float t);
+// The same as those two round gfxImage with ANIM_ZOOM, in one quick pass.
+void gfxImageZoom(int x, int y, int w, int h, const uint8_t *rgba, int iw, int ih, float t);
 void gfxEndFrame(void);  // presents and hands the frame to the harness
 
 // Real pixels per layout pixel (3 at 4K, 1.5 at 1080p, 1 at 720p), and the canvas size.

@@ -24,7 +24,7 @@ LIBDIRS  := -L$(PORTLIBS_SWITCH2)/lib -L$(PORTLIBS)/lib -L$(LIBNX)/lib
 CORE_LIBS := -lavformat -lavcodec -lswresample -lavutil -ldav1d -lcurl -ljansson -lbz2 -lz -lm -lounce_core
 WRAPPER_LIBS := -lkaihen_plugin -lounce_core
 
-CORE_SRCS := core_main.c core_link.c core_harness.c $(addprefix $(ROOT)/source/,player.c tidal.c net.c remote.c sort.c eq.c)
+CORE_SRCS := core_main.c core_link.c core_harness.c $(addprefix $(ROOT)/source/,player.c tidal.c net.c remote.c sort.c eq.c outvol.c qrcodegen.c)
 CORE_OBJS := $(addprefix $(BUILD)/,$(notdir $(CORE_SRCS:.c=.o))) $(BUILD)/assets.o
 vpath %.c . $(ROOT)/source
 

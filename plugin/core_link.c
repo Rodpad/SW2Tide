@@ -123,6 +123,8 @@ static int doCall(const LinkCall *c, const Item *items, Item *ret)
     case LF_XFADE: playerSetCrossfade(c->a); break;
     case LF_REPEAT: playerSetRepeat(c->a); break;
     case LF_NORM: playerSetNormalise(c->a); break;
+    case LF_AUTOQ: playerSetAutoqueue(c->a != 0); break;
+    case LF_SLEEP: playerSetSleep(c->a); break;
     case LF_CONTEXT: playerSetContextName(c->s); break;
     case LF_QADD: return playerQueueAdd(items, (int)c->nitems, c->a != 0);
     case LF_QJUMP: playerQueueJump(c->a, c->b); break;
@@ -130,6 +132,7 @@ static int doCall(const LinkCall *c, const Item *items, Item *ret)
     case LF_QUNDO: return playerQueueUndo();
     case LF_PEEK: return playerPeekNext(ret);
     case LF_QREMOVE: playerQueueRemove(c->a, c->b); break;
+    case LF_QREMOVETAG: return playerQueueRemoveTag((long long)c->t);
     case LF_QNEXT: return playerQueueNext(c->a, c->b, c->s);
     case LF_QMOVE: playerQueueMove(c->a, c->b, c->c); break;
     case LF_QCLEAR: playerQueueClear(); break;

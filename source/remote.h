@@ -9,14 +9,21 @@
 //   GET  /api/queue             the user's queue and what's next from the list
 //   GET  /api/list?src=...      a list: tracks albums artists playlists mixes recent home0
 //                               home1 album playlist mix artist top radio aradio page (with id=)
-//                               or search (with q=, t= SEARCH_* bits); off= n= pages it
+//                               or search (with q=, t= SEARCH_* bits); off= n= pages it,
+//                               find= only the rows with that word (play and add take it too)
 //   POST /api/radio?track= or ?artist=    plays that radio
 //   POST /api/play?src=&id=&i=&shuffle=   plays that list from item i (-1: the top)
 //   POST /api/add?src=&id=&i=&next=       queues item i (albums, playlists, mixes: their
 //                               tracks) or with i=-1 the whole list; next=1 plays next
 //   POST /api/cmd?op=...        toggle next prev seek(t) shuffle repeat like likeitem(k,id)
 //                               view(v=player|lyrics|vis|close) vis(style) vislyrics(on) visshufmin(a)
-//                               qjump/qremove/qnext(s,i) qmove(s,i,dir) qclear
+//                               qjump/qremove/qnext(s,i) qmove(s,i,dir) qclear qundo
+//                               volume(a) sleep(a minutes, 0 off) eq(on=0|1 or p=preset)
+//   GET  /api/myplaylists       the user's own playlists (to add to)
+//   POST /api/pledit?op=&pl=    the user's own playlists: remove(id,pos) insert(id,at: undoes it)
+//                               move(id,pos,to) rename(name); pos and to are places among its tracks
+//   POST /api/pladd?k=&id=&pl=  adds a track, or an album's, playlist's or mix's tracks, to
+//                               playlist pl, or to a new one called name=
 #pragma once
 #include <stdbool.h>
 
@@ -45,9 +52,12 @@ typedef enum {
     RC_Q_CLEAR,
     RC_PLAY_LIST,  // items/count from b (-1: the top), a: 1 shuffle, 0 in order, -1 as set; s: its name
     RC_ADD,        // items/count, a: 1 play next
+    RC_EQ,         // a: a preset (REMOTE_EQ_MAX names in RemoteUi), or -1: just on (b 1) or off (b 0)
 } RemoteOp;
 
 enum { RV_PLAYER, RV_LYRICS, RV_VIS, RV_CLOSE };
+
+#define REMOTE_EQ_MAX 20
 
 typedef struct {
     RemoteOp op;
@@ -67,6 +77,11 @@ typedef struct {
     int vis_shuf_min;  // visualiser shuffle: minutes, 0 each song
     bool autoqueue;
     bool headless;  // the background plugin: no screen, so no player/lyrics/visualiser views
+    // The equaliser of the output in use: on, which preset its bands are (-1 none), the presets.
+    bool eq_on;
+    int eq_preset, eq_count;
+    char eq_names[REMOTE_EQ_MAX][40];
+    const char *eq_out;  // "Handheld", "Docked", "Headphones" ("" unknown); a literal
 } RemoteUi;
 
 void remoteInit(void);
@@ -109,5 +124,14 @@ void remotePartySetLimit(int which, PartyLimit l);
 // Who queued a track (Item.updated carries its tag): the name they gave, or "a guest". false: not a guest's.
 //   POST /api/party/name   the guest's name cookie (sw2name) onto the songs they already queued
 bool remoteQueuedBy(const Item *it, char *out, size_t size);
+// Guests' own songs, and what admins can stop (Luke, 19 Dec):
+//   POST /api/party/remove    id= (pid in /api/party/mine): takes the guest's own waiting song out
+//   GET  /api/party/guests    who has queued songs, who is blocked, whether explicit songs are (admins)
+//   POST /api/party/block     p= (from /guests), drop=1 takes their waiting songs out too (admins)
+//   POST /api/party/unblock   id= (admins)
+//   POST /api/party/explicit  block=0|1: guests can't queue explicit songs (admins)
+// Blocks last until party mode is turned off.
+// Seconds of music waiting after the track playing (the user's queue and the rest of the list).
+int remoteQueueSeconds(void);
 // Settings > Phone remote: off closes the server.
 void remoteSetEnabled(bool on);

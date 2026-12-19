@@ -17,6 +17,7 @@ typedef struct {
     bool available;
     char artist[96];
     char album[128];
+    bool explicit_lyrics;  // tracks (sits in what was padding, so saved queues still fit)
     long long added;    // when it was favourited / added, as YYYYMMDDhhmmss (0 = unknown)
     long long updated;  // playlists: last change, YYYYMMDDhhmmss
     int released;       // albums: YYYYMMDD
@@ -152,6 +153,11 @@ bool tidalFavLoad(void);
 bool tidalIsFav(ItemKind kind, const char *id);  // ITEM_TRACK, ITEM_ALBUM or ITEM_PLAYLIST
 void tidalFavMark(ItemKind kind, const char *id, bool on);
 bool tidalSetFav(ItemKind kind, const char *id, bool on, char *err, int err_size);
+// Home's "New from artists you like" row: a header (id "nr-mine") and its albums, if known yet.
+// It is fetched in the background from tidalHome(0); the version goes up when it changes.
+bool tidalNewForYouRow(ItemList *out);
+unsigned tidalNewForYouVersion(void);
+void tidalNewForYouStop(void);  // before exit: waits for the background fetch to stop
 // The calling thread's list fetches don't report to the progress callback.
 void tidalQuietThread(void);
 // The user's own playlists (the ones they can add to), newest first.

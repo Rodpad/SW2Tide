@@ -11,7 +11,7 @@
 #include "player.h"
 
 #define LINK_PORT 28310
-#define LINK_PROTO 1
+#define LINK_PROTO 4
 
 typedef struct {
     uint32_t op, len;
@@ -39,6 +39,8 @@ enum {
     LF_GAPLESS, LF_XFADE, LF_REPEAT, LF_NORM, LF_CONTEXT, LF_QADD, LF_QJUMP, LF_UNDODROP, LF_QUNDO,
     LF_PEEK, LF_QREMOVE, LF_QNEXT, LF_QMOVE, LF_QCLEAR, LF_SAVE, LF_RESTORE, LF_EQ,
     LF_SAMPLES,  // a: how many samples the app wants (no answer)
+    LF_AUTOQ, LF_SLEEP,
+    LF_QREMOVETAG,  // t: the tag
 };
 
 typedef struct {

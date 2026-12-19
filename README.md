@@ -89,7 +89,7 @@ SW2Tide is free software, distributed under the GNU General Public License, vers
 
 ## Credits and licences
 
-- [Inter](https://github.com/rsms/inter) font, SIL Open Font License 1.1 (`third_party/Inter-OFL.txt`)
+- [Outfit](https://github.com/Outfitio/Outfit-Fonts) and [Inter](https://github.com/rsms/inter) fonts, SIL Open Font License 1.1 (`third_party/Outfit-OFL.txt`, `third_party/Inter-OFL.txt`)
 - [stb_image / stb_truetype](https://github.com/nothings/stb), public domain / MIT
 - [QR Code generator library](https://www.nayuki.io/page/qr-code-generator-library) by Project Nayuki, MIT
 - FFmpeg (GPL v2 or later), dav1d (BSD 2-Clause), curl (curl licence), Jansson (MIT), zlib, bzip2, libnx / libounce (ISC), mimalloc (MIT)

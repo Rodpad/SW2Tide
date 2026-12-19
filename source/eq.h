@@ -9,6 +9,14 @@
 
 extern const float EQ_FREQS[EQ_BANDS];
 
+// The built-in presets (the app adds the user's saved ones after them).
+#define EQ_PRESET_COUNT 7
+typedef struct {
+    const char *name;
+    float db[EQ_BANDS];
+} EqPreset;
+extern const EqPreset EQ_PRESETS[EQ_PRESET_COUNT];
+
 // Gains in dB (-EQ_MAX_DB..EQ_MAX_DB). Safe to call from any thread.
 void eqSet(const float *gains_db, bool on);
 // Filters interleaved stereo s16 in place (the audio thread).
