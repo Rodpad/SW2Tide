@@ -35,6 +35,7 @@ Widevine. Sign in with a QR code and stream lossless FLAC with your Tidal accoun
 
 **Playback and sound**
 - Lossless FLAC streaming
+- Audio output is 48 kHz / 16-bit
 - Gapless playback and crossfade (gapless albums stay gapless); the next track is prepared ahead, so skipping is quick
 - Volume normalisation using TIDAL's ReplayGain (track or album)
 - Autoqueue: when a list runs out, radio based on its last track keeps the music going
@@ -82,8 +83,6 @@ Widevine. Sign in with a QR code and stream lossless FLAC with your Tidal accoun
 1. Download `sw2tide.nro` from the [latest release](../../releases/latest).
 2. Copy it to `/switch/sw2tide/sw2tide.nro` on the SD card.
 3. Launch it from the homebrew menu and scan the QR code to sign in.
-
-Audio output is 48 kHz / 16-bit.
 
 ## Controls
 
